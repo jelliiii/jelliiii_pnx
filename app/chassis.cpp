@@ -42,7 +42,6 @@ void chassis_init(bsp::can::handle bus)
     const bsp::can::config can_config{bus, bsp::can::id_type::standard};
     can_init = bsp::can::init(can_config);
     // 6.初始化 topic 以便线程之间通信+注册线程到这个 topic 上
-    topic_init = chassis_cmd_topic.init();
     chassis_sub = chassis_cmd_topic.subscribe();
 }
 

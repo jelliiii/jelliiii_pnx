@@ -5,6 +5,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     app_start.cpp
     remoter_ps2.cpp
     driver_ps2.cpp
+    shoot_motor.cpp
+    remoter_dr16.cpp
 )
 #  指定头文件搜索路径 (这样你的代码里才能 #include "shoot_motor.hpp")
 target_include_directories(${PROJECT_NAME} PRIVATE

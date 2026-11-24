@@ -1,6 +1,7 @@
 
 #include "bsp_can.hpp"
 #include "bsp_dwt.hpp"
+#include "topic.hpp"
 
 static TX_THREAD shoot_thread;
 static uint8_t shoot_thread_stack[4096];
@@ -13,6 +14,10 @@ extern void ps2_thread_entry(ULONG thread_input);
 static TX_THREAD chassis_thread;
 static uint8_t chassis_thread_stack[4096];
 extern void chassis_thread_entry(ULONG thread_input);
+
+static TX_THREAD dr16_thread;
+static uint8_t dr16_thread_stack[4096];
+extern void dr16_thread_entry(ULONG thread_input);
 
 void shoot_task_start()
 {
@@ -32,10 +37,26 @@ void chassis_task_start()
         sizeof(chassis_thread_stack), 6, 6, TX_NO_TIME_SLICE, TX_AUTO_START);
 }
 
+void dr16_task_start()
+{
+    tx_thread_create(&dr16_thread, "dr16_task", dr16_thread_entry, 0, dr16_thread_stack,
+        sizeof(dr16_thread_stack), 4, 4, TX_NO_TIME_SLICE, TX_AUTO_START);
+}
+
 extern "C" void app_start()
 {
+    if (shoot_cmd_topic.init() != pnxtypes::status::ok)
+    {
+        return;
+    }
+    if (chassis_cmd_topic.init() != pnxtypes::status::ok)
+    {
+        return;
+    }
+
     bsp::dwt::init();
     ps2_task_start();
-    // shoot_task_start();
+    shoot_task_start();
+    dr16_task_start();
     // chassis_task_start();
 }
