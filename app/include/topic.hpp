@@ -19,3 +19,15 @@ struct ShootCommand
 };
 
 inline msg::topic<ShootCommand> shoot_cmd_topic{};
+
+struct CollectorCommand
+{
+    bool collect = false;
+    bool shovel_dump = false;
+    bool gate_open = false;
+
+    bool valid = false;
+    uint32_t time_us = 0;
+};
+
+inline msg::topic<CollectorCommand> collector_cmd_topic{};

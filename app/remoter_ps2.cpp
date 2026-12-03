@@ -5,6 +5,7 @@
 #include "usart.h" // 假设你用了串口打印调试
 #include <stdio.h>
 #include "msg.hpp"
+#include "bsp_dwt.hpp"
 
 PS2_Data_TypeDef ps2;
 constexpr float MAX_VX = 2.0f; // 前进最大 2 m/s
@@ -54,6 +55,21 @@ void ps2_task_loop()
     }
     // 4. 发布给底盘（发之前确保 chassis_cmd_topic.init() 已经被调用过了）
     chassis_cmd_topic.publish(new_cmd);
+    CollectorCommand cmd{};
+
+    cmd.time_us = static_cast<uint32_t>(bsp::dwt::timeline_us());
+
+    cmd.valid = ps2.mode == 0x73;
+
+    if (cmd.valid)
+    {
+        cmd.collect = ps2.btn2.triangle;
+        cmd.shovel_dump = ps2.btn1.left;
+        cmd.gate_open = ps2.btn1.right;
+    }
+
+    // 松开按键或数据无效时，也必须发布。
+    collector_cmd_topic.publish(cmd);
 }
 
 void ps2_thread_entry(ULONG thread_input)

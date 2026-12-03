@@ -53,7 +53,10 @@ extern "C" void app_start()
     {
         return;
     }
-
+    if (collector_cmd_topic.init() != pnxtypes::status::ok)
+    {
+        return;
+    }
     bsp::dwt::init();
     ps2_task_start();
     shoot_task_start();
