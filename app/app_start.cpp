@@ -59,7 +59,7 @@ extern "C" void app_start()
     }
     bsp::dwt::init();
     ps2_task_start();
-    shoot_task_start();
-    dr16_task_start();
-    // chassis_task_start();
+    // shoot_task_start();
+    // dr16_task_start();
+    chassis_task_start();
 }

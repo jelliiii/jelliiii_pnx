@@ -4,6 +4,7 @@
 #include "m2006.hpp"
 #include "dji_manager.hpp"
 #include "status.hpp"
+#include <cmath>
 
 class Chassis
 {
@@ -14,8 +15,19 @@ public:
         float a; // 半轮距
         float b; // 半轴距
         float max_wheel_speed;
-        int direction[4] = {1, 1, 1, 1}; // 实际调的时候可修改 1/-1，
+        int direction[4] = {-1, 1, 1, -1}; // 实际调的时候可修改 1/-1，
     };
+
+    struct ChassisFeedback
+    {
+        float vx = 0.0f; // 横向实际速度 m/s
+        float vy = 0.0f; // 纵向实际速度 m/s
+        float wz = 0.0f; // 实际角速度 rad/s
+
+        bool valid = false;
+    };
+
+    ChassisFeedback feedback{};
 
     motor::dji::manager chassis_motor_manager;
     motor::dji::m2006 motors[4]; // motor.cmd.velocity = direction[i] * wheel_target[i];
@@ -28,6 +40,8 @@ private:
 
     void solve_wheel_speed(); // 解算各电机速度并写入各个电机的 cmd
 
+    void forward_kinematics();
+
 public:
     Chassis(chassis_config& _config) : config(_config) {};
     void set_chassis_vel(float _vx, float _vy, float _wz); // 设置底盘速度并限速
@@ -36,14 +50,14 @@ public:
     bool all_online();
 };
 
-void Chassis::set_chassis_vel(float _vx, float _vy, float _wz)
+inline void Chassis::set_chassis_vel(float _vx, float _vy, float _wz)
 {
     vx = _vx;
     vy = _vy;
     wz = _wz;
 }
 
-bool Chassis::all_online()
+inline bool Chassis::all_online()
 {
     bool all_online = true;
     for (auto& m : motors)
@@ -57,7 +71,7 @@ bool Chassis::all_online()
     return all_online;
 }
 
-void Chassis::solve_wheel_speed()
+inline void Chassis::solve_wheel_speed()
 { // 考虑限幅
     const float rotate = wz * (config.a + config.b);
     const float inverse_radius = 1.0f / config.wheel_radius;
@@ -93,14 +107,64 @@ void Chassis::solve_wheel_speed()
     }
 }
 
-void Chassis::update(uint32_t now_us)
+inline void Chassis::forward_kinematics()
+{
+    // 1. 检查四个电机是否在线
+    if (!all_online())
+    {
+        feedback = {};
+        return;
+    }
+
+    // 2. 获取四个轮子的真实角速度
+    float w[4]{};
+
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        // 还原电机安装方向
+        w[i] = motors[i].fdb.velocity * static_cast<float>(config.direction[i]);
+
+        // 防止异常反馈参与运算
+        if (!std::isfinite(w[i]))
+        {
+            feedback = {};
+            return;
+        }
+    }
+
+    // 3. 获取底盘物理参数
+    const float R = config.wheel_radius;
+    const float L = config.a + config.b;
+
+    if (!(R > 0.0f) || !(L > 0.0f))
+    {
+        feedback = {};
+        return;
+    }
+
+    // 4. 麦轮正运动学
+
+    // 横向速度
+    feedback.vx = R * 0.25f * (-w[0] + w[1] - w[2] + w[3]);
+
+    // 纵向速度
+    feedback.vy = R * 0.25f * (w[0] + w[1] + w[2] + w[3]);
+
+    // 底盘旋转角速度
+    feedback.wz = R / (4.0f * L) * (w[0] - w[1] - w[2] + w[3]);
+
+    feedback.valid = true;
+}
+
+inline void Chassis::update(uint32_t now_us)
 {
     // 1. 读取四轮最新反馈
     for (auto& m : motors)
     {
         chassis_motor_manager.update_feedback(m);
     }
-    // 2. 检查指令和电机状态，设置模式及目标
+    //  2. 根据四轮反馈计算底盘实际速度
+    forward_kinematics();
     // 3. 解算、限幅，把目标写入各电机cmd(先判断是否在线)
     if (all_online())
     {
@@ -125,7 +189,7 @@ void Chassis::update(uint32_t now_us)
     chassis_motor_manager.transmit(now_us);
 }
 
-void Chassis::stop()
+inline void Chassis::stop()
 {
     vx = 0.0f;
     vy = 0.0f;

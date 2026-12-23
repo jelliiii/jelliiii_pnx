@@ -5,9 +5,6 @@
 
 using pnxtypes::status;
 
-motor::dji::m2006 roller_motor;
-motor::dji::config_t motor_config{36.0f, 1000, 1000.0f, 100.0f, 8192}; // 初始化配置可随时修改
-
 extern Chassis chassis;
 
 namespace
@@ -17,15 +14,20 @@ constexpr auto servo_timer = bsp::peripherals::tim1;
 constexpr auto shovel_channel = bsp::pwm::channel::ch1;
 constexpr auto gate_channel = bsp::pwm::channel::ch2;
 // 按舵机规格及机械限位修改。
-constexpr uint32_t min_pulse_us = 1000;
-constexpr uint32_t max_pulse_us = 2000;
+constexpr uint32_t min_pulse_us = 900;
+constexpr uint32_t max_pulse_us = 2700;
 constexpr uint32_t initial_pulse_us = 1500;
 
-constexpr uint32_t gate_closed_us = 1200;
-constexpr uint32_t gate_open_us = 1800;
+constexpr uint32_t gate_closed_us = 1900;
+constexpr uint32_t gate_open_us = 2650;
 
-constexpr uint32_t shovel_down_us = 1200;
-constexpr uint32_t shovel_dump_us = 1800;
+constexpr uint32_t shovel_down_us = 1630;
+constexpr uint32_t shovel_dump_us = 760;
+
+uint32_t current_shovel_pulse_us = shovel_down_us;
+uint32_t target_shovel_pulse_us = shovel_down_us;
+// 铲子调用移动的步长 (单位：微秒)，可更改
+constexpr uint32_t STEP_US = 1;
 
 } // namespace
 
@@ -67,11 +69,35 @@ pnxtypes::status collector_init(bsp::can::handle bus)
 
 void shovel_set_dump(bool dump)
 {
-    bsp::pwm::set_pulse_width_us(servo_timer, shovel_channel,
-        dump ? shovel_dump_us : shovel_down_us);
+    target_shovel_pulse_us = dump ? shovel_dump_us : shovel_down_us;
 }
 
 void rear_gate_set_open(bool open)
 {
     bsp::pwm::set_pulse_width_us(servo_timer, gate_channel, open ? gate_open_us : gate_closed_us);
+}
+
+void shovel_update()
+{
+    if (current_shovel_pulse_us < target_shovel_pulse_us)
+    {
+        current_shovel_pulse_us += STEP_US;
+        // 防止越过目标值
+        if (current_shovel_pulse_us > target_shovel_pulse_us)
+        {
+            current_shovel_pulse_us = target_shovel_pulse_us;
+        }
+    }
+    else if (current_shovel_pulse_us > target_shovel_pulse_us)
+    {
+        current_shovel_pulse_us -= STEP_US;
+        // 防止越过目标值
+        if (current_shovel_pulse_us < target_shovel_pulse_us)
+        {
+            current_shovel_pulse_us = target_shovel_pulse_us;
+        }
+    }
+
+    // 真正写入底层寄存器
+    bsp::pwm::set_pulse_width_us(servo_timer, shovel_channel, current_shovel_pulse_us);
 }

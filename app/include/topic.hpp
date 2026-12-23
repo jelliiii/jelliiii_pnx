@@ -6,6 +6,11 @@ struct ChassisCommand
     float vx;
     float vy;
     float wz;
+    bool forward;
+    bool backward;
+    bool r1 = false;
+    bool valid = false;
+    uint32_t time_us = 0;
 };
 
 inline msg::topic<ChassisCommand> chassis_cmd_topic{};
@@ -23,6 +28,7 @@ inline msg::topic<ShootCommand> shoot_cmd_topic{};
 struct CollectorCommand
 {
     bool collect = false;
+    bool anticollect = false;
     bool shovel_dump = false;
     bool gate_open = false;
 

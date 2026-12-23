@@ -8,11 +8,12 @@
 #include "bsp_dwt.hpp"
 
 PS2_Data_TypeDef ps2;
-constexpr float MAX_VX = 2.0f; // 前进最大 2 m/s
-constexpr float MAX_VY = 2.0f; // 平移最大 2 m/s
-constexpr float MAX_WZ = 5.0f; // 旋转最大 5 rad/s
+constexpr float MAX_VX = 3.0f; // 前进最大 2 m/s
+constexpr float MAX_VY = 3.0f; // 平移最大 2 m/s
+constexpr float MAX_WZ = 7.0f; // 旋转最大 5 rad/s
 
-static ChassisCommand new_cmd{0.0f, 0.0f, 0.0f};
+static ChassisCommand new_cmd{0.0f, 0.0f, 0.0f, false, false};
+static CollectorCommand cmd{};
 
 static float normalize_stick(uint8_t raw)
 {
@@ -45,6 +46,14 @@ void ps2_task_loop()
         new_cmd.vx = normalize_stick(ps2.LX) * MAX_VX;
         new_cmd.vy = -normalize_stick(ps2.LY) * MAX_VY;
         new_cmd.wz = -normalize_stick(ps2.RX) * MAX_WZ;
+        new_cmd.forward = ps2.btn1.up;
+        new_cmd.backward = ps2.btn1.down;
+        cmd.valid = true;
+        cmd.collect = ps2.btn2.square;
+        cmd.shovel_dump = ps2.btn2.triangle;
+        cmd.gate_open = ps2.btn2.circle;
+        cmd.anticollect = ps2.btn2.cross;
+        cmd.time_us = static_cast<uint32_t>(bsp::dwt::timeline_us());
     }
     else
     {
@@ -52,22 +61,18 @@ void ps2_task_loop()
         new_cmd.vx = 0.0f;
         new_cmd.vy = 0.0f;
         new_cmd.wz = 0.0f;
+        cmd.valid = false;
+        new_cmd.forward = false;
+        new_cmd.backward = false;
     }
-    // 4. 发布给底盘（发之前确保 chassis_cmd_topic.init() 已经被调用过了）
+    new_cmd.valid = cmd.valid;
+
+    new_cmd.r1 = cmd.valid && ps2.btn2.R1;
+
+    new_cmd.time_us = static_cast<uint32_t>(bsp::dwt::timeline_us());
+
+    // 发布给底盘（发之前确保 chassis_cmd_topic.init() 已经被调用过了）
     chassis_cmd_topic.publish(new_cmd);
-    CollectorCommand cmd{};
-
-    cmd.time_us = static_cast<uint32_t>(bsp::dwt::timeline_us());
-
-    cmd.valid = ps2.mode == 0x73;
-
-    if (cmd.valid)
-    {
-        cmd.collect = ps2.btn2.triangle;
-        cmd.shovel_dump = ps2.btn1.left;
-        cmd.gate_open = ps2.btn1.right;
-    }
-
     // 松开按键或数据无效时，也必须发布。
     collector_cmd_topic.publish(cmd);
 }
