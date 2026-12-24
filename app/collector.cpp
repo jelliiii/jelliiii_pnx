@@ -19,10 +19,10 @@ constexpr uint32_t max_pulse_us = 2700;
 constexpr uint32_t initial_pulse_us = 1500;
 
 constexpr uint32_t gate_closed_us = 1900;
-constexpr uint32_t gate_open_us = 2650;
+constexpr uint32_t gate_open_us = 2680;
 
-constexpr uint32_t shovel_down_us = 1630;
-constexpr uint32_t shovel_dump_us = 760;
+constexpr uint32_t shovel_down_us = 1680;
+constexpr uint32_t shovel_dump_us = 800;
 
 uint32_t current_shovel_pulse_us = shovel_down_us;
 uint32_t target_shovel_pulse_us = shovel_down_us;

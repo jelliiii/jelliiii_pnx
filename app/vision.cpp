@@ -199,14 +199,26 @@ float TargetVelocityEstimator::update(float dy, float chassis_left_velocity, uin
         reset();
         return 0.0f;
     }
+    // 10. 自适应滤波
+    // 判断是否发生明显反向
+    const bool reversing = raw_velocity * filtered_velocity < 0.0f &&
+                           std::fabs(raw_velocity) > 0.20f && std::fabs(filtered_velocity) > 0.15f;
 
-    // 10. 一阶低通滤波
-    const float alpha = dt / (FILTER_TAU + dt);
+    // 正常跟随使用较强滤波
+    // 反向时使用较弱滤波
+    const float tau = reversing ? 0.010f : 0.060f;
+
+    const float alpha = dt / (tau + dt);
+
+    // 反向时立即消除旧方向的前馈
+    if (reversing)
+    {
+        filtered_velocity = 0.0f;
+    }
 
     filtered_velocity += alpha * (raw_velocity - filtered_velocity);
 
-    // 11. 限制前馈速度
-    filtered_velocity = clamp_value(filtered_velocity, MAX_TARGET_SPEED);
+    filtered_velocity = clamp_value(filtered_velocity, MAX_TARGET_SPEED); // 11. 限制前馈速度
 
     valid = true;
 
@@ -254,8 +266,15 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     const float position_error = std::hypot(error_x, error_y);
 
     // 转换为车身前进、向左的速度
-    output.forward = -config.kp_position * deadzone(error_x, 0.015f);
-    output.left = feedforward_left - config.kp_position * deadzone(error_y, 0.015f);
+    output.forward = -config.kp_forward * deadzone(error_x, 0.015f);
+    const float position_left = -config.kp_left * deadzone(error_y, 0.015f);
+    float ff_left = feedforward_left;
+    // 位置偏差明显，并且位置修正与前馈方向冲突
+    if (position_left * ff_left < 0.0f && std::fabs(error_y) > 0.04f)
+    {
+        ff_left *= 0.2f;
+    }
+    output.left = position_left + ff_left;
     output.yaw = config.kp_angle * deadzone(error_angle, 0.015f);
 
     // 平移速度等比例限幅
@@ -304,7 +323,7 @@ bool vision_read(VisionFrame& output, uint32_t& rx_time_us, uint32_t& frame_id)
     return received && uint32_t(now_us - rx_time_us) < 200000U;
 }
 
-void vision_send(VisionCommand command)
+void vision_send(int command)
 {
     static uint64_t last_send_us = 0;
 
@@ -316,10 +335,14 @@ void vision_send(VisionCommand command)
     }
 
     last_send_us = now;
+    VisionCommand packet{};
 
-    const uint8_t data = static_cast<uint8_t>(command);
+    packet.header = 0xA5;
+    packet.status = command;
+    packet.checksum = static_cast<uint8_t>(packet.header + static_cast<uint8_t>(packet.status));
 
-    bsp::usart::transmit(bsp::usart::handle::usart6, &data, 1, 1);
+    bsp::usart::transmit(bsp::usart::handle::usart6, reinterpret_cast<const uint8_t*>(&packet),
+        sizeof(packet), 1);
 }
 
 void TargetVelocityEstimator::reset()

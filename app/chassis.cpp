@@ -9,12 +9,13 @@
 #include "usart.h"
 #include "remoter.hpp"
 // TODO:电机 id，底盘参数，电机配置，底盘前进平移旋转最大速度，pid 参数，视觉自动跟随 pid 参数
-Chassis::chassis_config _chassis_config{0.0375, 0.160, 0.134, 15.0f}; // 设置物理参数(最大轮速)
+Chassis::chassis_config _chassis_config{0.0375, 0.160, 0.134, 20.0f}; // 设置物理参数(最大轮速)
 Chassis chassis(_chassis_config);
 motor::dji::config_t motor_config{36.0f, 2000, 2000.0f, 200.0f, 8192}; // 初始化配置可随时修改
-VisionControlConfig vision_config{0.30f, 6.0f, 5.0f, 1.0f, 1.0f, 0.05f, 0.03f}; // 有待实际测
-constexpr float collect_speed = -30.0f;
+VisionControlConfig vision_config{0.20f, 6.0f, 10.0f, 5.0f, 1.0f, 1.0f, 0.05f, 0.03f}; // 有待实际测
+constexpr float collect_speed = -20.0f;
 constexpr float button_speed = 0.6f;
+constexpr float KF = 0.6f; // 速度前馈系数，可改
 
 motor::dji::m2006 roller{};
 static msg::subscriber<ChassisCommand> chassis_sub;
@@ -275,7 +276,7 @@ static void auto_exchange(uint64_t now, uint64_t dt)
     target_left_velocity = target_estimator.update(frame.dy, chassis_left_velocity,
         vision_frame_time_us, vision_frame_id);
     // 持续跟随
-    const auto v = calculate_vision_velocity(frame, vision_config, 0.0f);
+    const auto v = calculate_vision_velocity(frame, vision_config, KF * target_left_velocity);
     velocity_debug = v;
     chassis.set_chassis_vel(-v.left, v.forward, v.yaw);
 
@@ -359,8 +360,7 @@ static void auto_control(uint64_t now)
         safe_stop();
         return;
     }
-
-    vision_send(state == RobotState::EXCHANGE ? VisionCommand::EXCHANGE : VisionCommand::EXIT);
+    vision_send(state == RobotState::EXCHANGE ? 0 : 1);
 
     vision_fresh_debug = vision_read(frame, vision_frame_time_us, vision_frame_id);
 

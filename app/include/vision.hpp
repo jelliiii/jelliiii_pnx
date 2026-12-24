@@ -9,8 +9,9 @@ struct VisionControlConfig
 {
     float distance = 0.010f;
 
-    float kp_position = 500.0f;
-    float kp_angle = 300.0f;
+    float kp_forward = 5.0f;
+    float kp_left = 10.0f;
+    float kp_angle = 3.0f;
 
     float max_linear_speed = 0.50f;
     float max_angular_speed = 0.50f;
@@ -19,10 +20,11 @@ struct VisionControlConfig
     float angle_tolerance = 0.3f;
 };
 
-enum class VisionCommand : uint8_t
+struct VisionCommand
 {
-    EXCHANGE = 0, // 寻找兑换码
-    EXIT = 1      // 寻找退出码
+    uint8_t header;   // 帧头，固定为 0xA5
+    uint8_t status;   // 1:exchange 2:exit 视觉状态 (VisionStatus)
+    uint8_t checksum; // 校验和
 };
 
 struct VisionFrame
@@ -80,5 +82,5 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     float feedforward_left = 0.0f);
 pnxtypes::status vision_start();
 bool vision_read(VisionFrame& output, uint32_t& rx_time_us, uint32_t& frame_id);
-void vision_send(VisionCommand command);
+void vision_send(int command);
 #pragma pack()
