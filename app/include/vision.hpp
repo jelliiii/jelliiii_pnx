@@ -1,8 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "status.hpp"
-
-#pragma pack(1) // 强制 1 字节对齐，极其重要！
+#include "vision_rx.hpp"
 
 // 参数待调
 struct VisionControlConfig
@@ -23,19 +22,11 @@ struct VisionControlConfig
 struct VisionCommand
 {
     uint8_t header;   // 帧头，固定为 0xA5
-    uint8_t status;   // 1:exchange 2:exit 视觉状态 (VisionStatus)
+    uint8_t status;   // 0:exchange 1:exit
     uint8_t checksum; // 校验和
 };
 
-struct VisionFrame
-{
-    uint8_t header;   // 帧头，固定为 0xA5
-    uint8_t status;   // 视觉状态 (VisionStatus)
-    float dx;         // 纵向距离：目标在车正前方多少米 (正数向前)
-    float dy;         // 横向距离：目标在车左侧还是右侧多少米 (建议规定正数向左)
-    float dyaw;       // 偏航角：目标相对车头的偏角，单位度 (建议规定正数向左)
-    uint8_t checksum; // 校验和
-};
+static_assert(sizeof(VisionCommand) == 3);
 
 struct AutoVelocity
 {
@@ -65,7 +56,7 @@ public:
     // 估计是否有效
     bool valid = false;
 
-    float update(float dy, float chassis_left_velocity, uint32_t frame_time_us, uint32_t frame_id);
+    float update(float dy, float chassis_left_velocity, uint32_t image_time_us, uint32_t frame_id);
 
     void reset();
 
@@ -81,6 +72,5 @@ private:
 AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& config,
     float feedforward_left = 0.0f);
 pnxtypes::status vision_start();
-bool vision_read(VisionFrame& output, uint32_t& rx_time_us, uint32_t& frame_id);
+bool vision_read(VisionFrame& output);
 void vision_send(int command);
-#pragma pack()

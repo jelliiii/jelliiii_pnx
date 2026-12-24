@@ -4,90 +4,12 @@
 #include "vision.hpp"
 #include "bsp_dwt.hpp"
 #include <cmath>
-#include <cstring>
 #include "tx_api.h"
 #include "usart.h"
 static memory::buffer<128> vision_buffer RAM_D1_BSS;
 
-VisionFrame vision_data{};
-uint32_t last_vision_rx_us = 0; // 记录最后一次收到视觉数据的时间
-bool vision_online = false;
-
+static VisionReceiver vision_receiver;
 volatile uint32_t vision_rx_bytes = 0;
-volatile uint32_t vision_good_frames = 0;
-volatile uint32_t vision_bad_frames = 0;
-
-extern float target_left_velocity;
-
-// 由你的视觉协议解析模块实现：
-// 必须在返回前复制数据；不能保存 data 指针供之后使用。
-// 在中断中调用，不能阻塞。
-void vision_push_bytes_from_isr(const uint8_t* data, uint32_t len)
-{
-    static_assert(sizeof(VisionFrame) == 15, "VisionFrame must match the 15-byte protocol");
-
-    // static：函数返回后，未完成的帧仍然保留。
-    static uint8_t frame[sizeof(VisionFrame)]{};
-    static uint32_t used = 0;
-
-    if (data == nullptr)
-    {
-        return;
-    }
-
-    for (uint32_t i = 0; i < len; ++i)
-    {
-        // 尚未开始组帧：寻找帧头。
-        if (used == 0 && data[i] != 0xA5)
-        {
-            continue;
-        }
-
-        frame[used++] = data[i];
-
-        // 不足一帧，继续接收；函数结束也不清空。
-        if (used < sizeof(VisionFrame))
-        {
-            continue;
-        }
-
-        VisionFrame temp{};
-        std::memcpy(&temp, frame, sizeof(temp));
-
-        uint8_t sum = 0;
-        for (uint32_t j = 0; j < sizeof(VisionFrame) - 1; ++j)
-        {
-            sum = static_cast<uint8_t>(sum + frame[j]);
-        }
-
-        const bool status_valid = temp.status <= 3;
-        const bool found = temp.status & 0x01; // LOST 时不使用位姿，不要求这些字段有意义。
-        const bool pose_valid = !found || (std::isfinite(temp.dx) && std::isfinite(temp.dy) &&
-                                              std::isfinite(temp.dyaw));
-        if (sum == temp.checksum && status_valid && pose_valid)
-        {
-            ++vision_good_frames;
-            vision_data = temp;
-            last_vision_rx_us = static_cast<uint32_t>(bsp::dwt::timeline_us());
-
-            vision_online = true;
-            used = 0;
-        }
-        else
-        {
-            // 当前候选帧错误，寻找其中下一个可能的帧头。
-            uint32_t next = 1;
-
-            while (next < used && frame[next] != 0xA5)
-            {
-                ++next;
-            }
-
-            used -= next;
-            std::memmove(frame, frame + next, used);
-        }
-    }
-}
 
 static void vision_rx_callback(bsp::usart::handle port, uint8_t* data, uint32_t len)
 {
@@ -96,7 +18,7 @@ static void vision_rx_callback(bsp::usart::handle port, uint8_t* data, uint32_t 
         return;
     }
     vision_rx_bytes += len;
-    vision_push_bytes_from_isr(data, len);
+    vision_receiver.push(data, len, bsp::dwt::timeline_us());
 }
 
 pnxtypes::status vision_start()
@@ -133,7 +55,7 @@ static float clamp_value(float value, float limit)
 }
 
 // 预测兑换框速度
-float TargetVelocityEstimator::update(float dy, float chassis_left_velocity, uint32_t frame_time_us,
+float TargetVelocityEstimator::update(float dy, float chassis_left_velocity, uint32_t image_time_us,
     uint32_t frame_id)
 {
     constexpr float MAX_TARGET_SPEED = 0.5f;
@@ -155,7 +77,7 @@ float TargetVelocityEstimator::update(float dy, float chassis_left_velocity, uin
     if (!initialized)
     {
         last_dy = dy;
-        last_time_us = frame_time_us;
+        last_time_us = image_time_us;
         last_frame_id = frame_id;
 
         initialized = true;
@@ -170,8 +92,8 @@ float TargetVelocityEstimator::update(float dy, float chassis_left_velocity, uin
         return filtered_velocity;
     }
 
-    // 4. 计算视觉帧之间的时间差
-    uint32_t delta_us = frame_time_us - last_time_us;
+    // 4. 使用同一相机时钟差分，避免把收包抖动计入图像间隔。
+    const uint32_t delta_us = image_time_us - last_time_us;
 
     dt = static_cast<float>(delta_us) * 1e-6f;
 
@@ -190,7 +112,7 @@ float TargetVelocityEstimator::update(float dy, float chassis_left_velocity, uin
 
     // 8. 更新历史数据
     last_dy = dy;
-    last_time_us = frame_time_us;
+    last_time_us = image_time_us;
     last_frame_id = frame_id;
 
     // 9. 检查异常跳变
@@ -206,7 +128,7 @@ float TargetVelocityEstimator::update(float dy, float chassis_left_velocity, uin
 
     // 正常跟随使用较强滤波
     // 反向时使用较弱滤波
-    const float tau = reversing ? 0.010f : 0.060f;
+    const float tau = reversing ? 0.010f : FILTER_TAU;
 
     const float alpha = dt / (tau + dt);
 
@@ -302,25 +224,13 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     return output;
 }
 
-bool vision_read(VisionFrame& output, uint32_t& rx_time_us, uint32_t& frame_id)
+bool vision_read(VisionFrame& output)
 {
-    bool received;
-
     const auto previous = tx_interrupt_control(TX_INT_DISABLE);
-
-    output = vision_data;
-
-    rx_time_us = last_vision_rx_us;
-
-    frame_id = vision_good_frames;
-
-    received = vision_online;
-
+    output = vision_receiver.latest();
     tx_interrupt_control(previous);
 
-    const uint32_t now_us = static_cast<uint32_t>(bsp::dwt::timeline_us());
-
-    return received && uint32_t(now_us - rx_time_us) < 200000U;
+    return output.fresh(bsp::dwt::timeline_us());
 }
 
 void vision_send(int command)
