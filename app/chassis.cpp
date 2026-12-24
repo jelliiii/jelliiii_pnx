@@ -33,8 +33,6 @@ volatile uint8_t auto_debug = 0;
 AutoVelocity velocity_debug{};
 // 兑换框速度估计器
 static TargetVelocityEstimator target_estimator{};
-static uint32_t vision_frame_id = 0;
-static uint32_t vision_frame_time_us = 0;
 static float target_left_velocity = 0.0f;
 static float chassis_left_velocity = 0.0f;
 
@@ -274,7 +272,7 @@ static void auto_exchange(uint64_t now, uint64_t dt)
     chassis_left_velocity = -chassis.feedback.vx;
     // 预测兑换框速度
     target_left_velocity = target_estimator.update(frame.dy, chassis_left_velocity,
-        vision_frame_time_us, vision_frame_id);
+        frame.image_time_us, frame.sequence);
     // 持续跟随
     const auto v = calculate_vision_velocity(frame, vision_config, KF * target_left_velocity);
     velocity_debug = v;
@@ -362,9 +360,10 @@ static void auto_control(uint64_t now)
     }
     vision_send(state == RobotState::EXCHANGE ? 0 : 1);
 
-    vision_fresh_debug = vision_read(frame, vision_frame_time_us, vision_frame_id);
+    const uint32_t previous_generation = frame.generation;
+    vision_fresh_debug = vision_read(frame);
 
-    if (!vision_fresh_debug)
+    if (!vision_fresh_debug || frame.generation != previous_generation)
     {
         target_estimator.reset();
         target_left_velocity = 0.0f;
