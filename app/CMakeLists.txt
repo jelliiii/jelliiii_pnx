@@ -8,6 +8,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     chassis.cpp
     collector.cpp
     vision.cpp
+    vision_tracking.cpp
 )
 #  指定头文件搜索路径 (这样你的代码里才能 #include "shoot_motor.hpp")
 target_include_directories(${PROJECT_NAME} PRIVATE

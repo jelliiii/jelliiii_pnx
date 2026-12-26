@@ -18,8 +18,8 @@ constexpr uint32_t min_pulse_us = 900;
 constexpr uint32_t max_pulse_us = 2700;
 constexpr uint32_t initial_pulse_us = 1500;
 
-constexpr uint32_t gate_closed_us = 1900;
-constexpr uint32_t gate_open_us = 2680;
+constexpr uint32_t gate_closed_us = 1000;
+constexpr uint32_t gate_open_us = 1900;
 
 constexpr uint32_t shovel_down_us = 1680;
 constexpr uint32_t shovel_dump_us = 800;
