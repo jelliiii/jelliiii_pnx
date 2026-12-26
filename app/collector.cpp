@@ -1,6 +1,7 @@
 #include "bsp_pwm.hpp"
 #include "m2006.hpp"
 #include "chassis.hpp"
+#include "exchange_gate.hpp"
 #include "dji_motor.hpp"
 
 using pnxtypes::status;
@@ -72,9 +73,12 @@ void shovel_set_dump(bool dump)
     target_shovel_pulse_us = dump ? shovel_dump_us : shovel_down_us;
 }
 
-void rear_gate_set_open(bool open)
+void rear_gate_set_position(GatePosition position)
 {
-    bsp::pwm::set_pulse_width_us(servo_timer, gate_channel, open ? gate_open_us : gate_closed_us);
+    constexpr uint32_t half_us = (gate_open_us + gate_closed_us) / 2U;
+    const uint32_t pulse = position == GatePosition::FULL ? gate_open_us :
+                           position == GatePosition::HALF ? half_us : gate_closed_us;
+    bsp::pwm::set_pulse_width_us(servo_timer, gate_channel, pulse);
 }
 
 void shovel_update()

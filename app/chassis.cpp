@@ -1,4 +1,5 @@
 #include "chassis.hpp"
+#include "exchange_gate.hpp"
 #include "bsp_can.hpp"
 #include "bsp_dwt.hpp"
 #include "topic.hpp"
@@ -98,10 +99,9 @@ static ExitPhase exit_phase = ExitPhase::STOPPED;
 static bool field_locked = false;
 static bool wait_neutral = false;
 static bool confirming = false;
-static bool gate_open = false;
+static ExchangeGate exchange_gate{};
 
 void shovel_set_dump(bool dump);
-void rear_gate_set_open(bool open);
 void shovel_update();
 pnxtypes::status collector_init(bsp::can::handle bus);
 
@@ -152,9 +152,9 @@ void chassis_init(bsp::can::handle bus)
 static void safe_stop()
 {
     chassis.set_chassis_vel(0.0f, 0.0f, 0.0f);
-    gate_open = false;
+    exchange_gate = {};
     confirming = false;
-    rear_gate_set_open(false);
+    rear_gate_set_position(GatePosition::CLOSED);
 }
 
 static void reset_control(RobotState next, uint64_t now)
@@ -371,7 +371,7 @@ static void manual_control()
     // 松开或通信超时：铲子放下，后门关闭。
     shovel_set_dump(valid && collector_cmd.shovel_dump);
     shovel_update();
-    rear_gate_set_open(valid && collector_cmd.gate_open);
+    rear_gate_set_position(valid && collector_cmd.gate_open ? GatePosition::FULL : GatePosition::CLOSED);
 }
 
 // 清理过往跟随记录
@@ -594,7 +594,11 @@ static void auto_exchange(uint64_t now, uint64_t dt)
 
     chassis.set_chassis_vel(-v.left, v.forward, v.yaw);
 
-    // 下面继续保留原来的开门、到位判断逻辑
+    // 开门只用真实观测，不用速度预测值或切换前的旧帧。
+    if (frame.received_us >= auto_start_us)
+    {
+        rear_gate_set_position(exchange_gate.update(frame, vision_config.distance));
+    }
 }
 
 // 自动退出阶段
@@ -760,11 +764,12 @@ static void auto_control(uint64_t now)
     }
 }
 
-// CAN 故障保持红闪优先，场地禁控期间蓝闪，解禁后绿灯常亮。
+// CAN 故障保持红闪优先，兑换蓝闪，退出黄闪，手动绿灯常亮。
 static void update_status_light()
 {
     static bool error_seen = false;
-    static bool was_locked = false;
+    static RobotState previous = RobotState::MANUAL;
+    static bool initialized = false;
     static bool lit = true;
     static uint32_t last_flash_ms = 0;
 
@@ -773,19 +778,20 @@ static void update_status_light()
         bsp::can::current_status(bsp::can::handle::can1) != pnxtypes::status::ok ||
         (sem != nullptr && tx_semaphore_get(sem, TX_NO_WAIT) == TX_SUCCESS);
     const uint32_t now_ms = HAL_GetTick();
-    if (!error_seen && (error_now || field_locked != was_locked))
+    if (!error_seen && (error_now || !initialized || state != previous))
     {
         error_seen = error_now;
-        was_locked = field_locked;
+        previous = state;
+        initialized = true;
         lit = true;
         last_flash_ms = now_ms;
-        if (!error_seen && !field_locked)
+        if (!error_seen && state == RobotState::MANUAL)
         {
             led::on(led::color::green);
             return;
         }
     }
-    else if ((error_seen || field_locked) && uint32_t(now_ms - last_flash_ms) >= 200U)
+    else if ((error_seen || state != RobotState::MANUAL) && uint32_t(now_ms - last_flash_ms) >= 200U)
     {
         last_flash_ms = now_ms;
         lit = !lit;
@@ -797,7 +803,8 @@ static void update_status_light()
 
     if (lit)
     {
-        led::on(error_seen ? led::color::red : led::color::blue);
+        const auto color = state == RobotState::EXIT ? led::color::yellow : led::color::blue;
+        led::on(error_seen ? led::color::red : color);
     }
     else
     {

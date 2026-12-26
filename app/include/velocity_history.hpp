@@ -10,13 +10,17 @@ class VelocityHistory
         uint64_t time;
         float speed;
     };
+
     static constexpr unsigned capacity = 320;
     Sample samples[capacity]{};
     unsigned head = 0;
     unsigned count = 0;
 
 public:
-    void clear() { count = 0; }
+    void clear()
+    {
+        count = 0;
+    }
 
     void push(uint64_t time, float speed)
     {
@@ -37,10 +41,12 @@ public:
         }
     }
 
-    // 区间端点线性插值，梯形积分。最后一次反馈到当前最多保持 5 ms。
+    // 两次图像曝光之间的底盘位移
+    //  区间端点线性插值，梯形积分。最后一次反馈到当前最多保持 5 ms。
     bool displacement(uint64_t begin, uint64_t end, float& meters) const
     {
-        if (!count || begin >= end || begin < samples[(head + capacity + 1 - count) % capacity].time)
+        if (!count || begin >= end ||
+            begin < samples[(head + capacity + 1 - count) % capacity].time)
         {
             return false;
         }
@@ -66,7 +72,8 @@ public:
                 continue;
             }
             const auto start = begin > a.time ? begin : a.time;
-            const float fraction = 0.5f * float((start - a.time) + (end - a.time)) / float(b.time - a.time);
+            const float fraction =
+                0.5f * float((start - a.time) + (end - a.time)) / float(b.time - a.time);
             sum += (a.speed + fraction * (b.speed - a.speed)) * float(end - start);
             end = start;
         }
