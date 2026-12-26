@@ -1,10 +1,20 @@
 #include "vision.hpp"
 
+// 手动校准曝光到收包的延迟（毫秒）。正值把曝光时刻往前推，负值往后移。
+constexpr int32_t VISION_DELAY_OFFSET_MS = 1;
+
+static uint64_t capture_delay_us(const VisionFrame& frame)
+{
+    const int64_t measured = static_cast<int64_t>(frame.total_age_us(frame.received_us));
+    const int64_t adjusted = measured + VISION_DELAY_OFFSET_MS * 1000LL;
+    return adjusted > 0 ? static_cast<uint64_t>(adjusted) : 0ULL;
+}
+
 constexpr float NORMAL_TAU = 0.060f;
 constexpr float START_TAU = 0.020f;
 constexpr float STOP_TAU = 0.010f;
 constexpr float REVERSE_TAU = 0.010f;
-constexpr uint8_t FAST_FILTER_FRAMES = 3;
+constexpr uint8_t FAST_FILTER_FRAMES = 5;
 
 static float clamp_value(float value, float limit)
 {
@@ -62,7 +72,7 @@ float TargetVelocityEstimator::update(const VisionFrame& frame, const VelocityHi
 
     // 时间间隔过长，历史数据失去参考意义
     // PTS 仅做差，曝光时刻通过本地收包时间和相机帧龄回推。
-    const auto delay = frame.total_age_us(frame.received_us);
+    const auto delay = capture_delay_us(frame);
     const auto capture = frame.received_us - delay;
     float distance = 0;
     if (delta_us > 100000U || frame.received_us < delay + delta_us ||
@@ -206,7 +216,8 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     const float angle = frame.dyaw * DEG_TO_RAD;
 
     // 计算车尾坐标系下的目标位置误差
-    const float error_x = frame.dx - config.distance * std::cos(angle);
+    // 与后门距离判断一致，保持相机纵向距离，不随 yaw 缩短。
+    const float error_x = frame.dx - config.distance;
 
     const float error_y = frame.dy - config.distance * std::sin(angle);
 
@@ -215,7 +226,8 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     const float position_error = std::hypot(error_x, error_y);
 
     // 转换为车身前进、向左的速度
-    output.forward = -config.kp_forward * deadzone(error_x, 0.015f);
+    const float kp = error_x < 0.0f ? config.kp_retreat : config.kp_forward;
+    output.forward = -kp * deadzone(error_x, config.forward_deadzone_m);
     // 增益连续变化
     // 只修正横向控制误差，开门、到位和纵向保护使用原始观测。
     const float control_error_y = error_y - correction_left;
@@ -245,9 +257,13 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     const float position_left = -dynamic_kp_left * deadzone(control_error_y, 0.015f);
     float ff_left = feedforward_left;
     // 位置偏差明显，并且位置修正与前馈方向冲突
-    if (position_left * ff_left < 0.0f && abs_error_y > 0.04f)
+    if (position_left * ff_left < 0.0f)
     {
-        ff_left *= 0.2f;
+        float ratio = (abs_error_y - 0.02f) / 0.04f;
+
+        ratio = std::fmax(0.0f, std::fmin(ratio, 1.0f));
+
+        ff_left *= 1.0f - 0.8f * ratio;
     }
     output.left = position_left + ff_left;
     output.yaw = config.kp_angle * deadzone(error_angle, 0.015f);
@@ -270,6 +286,24 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     return output;
 }
 
+// 车尾朝框，正纵向速度是远离。轮缘峰值为 |vx| + |vy| + L|wz|。
+void reserve_retreat_speed(AutoVelocity& v, float wheel_limit_mps, float arm_m)
+{
+    if (v.forward <= 0.0f)
+    {
+        return;
+    }
+    v.forward = std::fmin(v.forward, wheel_limit_mps);
+    const float remaining = wheel_limit_mps - v.forward;
+    const float required = std::fabs(v.left) + arm_m * std::fabs(v.yaw);
+    if (required > remaining)
+    {
+        const float scale = remaining / required;
+        v.left *= scale;
+        v.yaw *= scale;
+    }
+}
+
 void TargetVelocityEstimator::reset()
 {
     *this = TargetVelocityEstimator{};
@@ -283,10 +317,15 @@ void TargetVelocityEstimator::predict(const VisionFrame& frame, const VelocityHi
     prediction_used = false;
     predicted_dy = frame.dy;
     target_shift = chassis_shift = correction_left = 0;
-    const auto age = frame.total_age_us(now);
+    // 只校准收包前的延迟，保留板上实际等待时间及原始帧龄保护。
+    if (now < frame.received_us || frame.total_age_us(now) > 100000U)
+    {
+        return;
+    }
+    const auto age = capture_delay_us(frame) + (now - frame.received_us);
     if (!valid || suppress_prediction || frame.status != 1 || frame.sequence != last_frame_id ||
-        !std::isfinite(yaw_rate) || std::fabs(yaw_rate) > 0.3f ||
-        age > 100000U || age > now || !history.displacement(now - age, now, chassis_shift))
+        !std::isfinite(yaw_rate) || std::fabs(yaw_rate) > 0.3f || age > 100000U || age > now ||
+        !history.displacement(now - age, now, chassis_shift))
     {
         return;
     }

@@ -12,10 +12,10 @@ void rear_gate_set_position(GatePosition position);
 
 struct ExchangeGate
 {
-    static constexpr float distance_tolerance_m = 0.01f; // 允许比目标距离远 1 cm（纵向距离）
-    static constexpr float center_m = 0.03f;             // 连续居中才全开（偏离 3cm 以内）
-    static constexpr float half_m = 0.05f;               // 全开后超过此偏差退回半开
-    static constexpr uint32_t confirm_us = 300'000U;     // 持续超过 300ms 就算有效
+    static constexpr float distance_tolerance_m = 0.015f; // 允许比目标距离远 1 cm（纵向距离）
+    static constexpr float center_m = 0.05f;              // 连续居中才全开（偏离 3cm 以内）
+    static constexpr float half_m = 0.06f;                // 全开后超过此偏差退回半开
+    static constexpr uint32_t confirm_us = 250'000U;      // 持续超过 300ms 就算有效
     static_assert(half_m >= center_m);
 
     GatePosition position = GatePosition::CLOSED;

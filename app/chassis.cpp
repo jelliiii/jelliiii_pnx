@@ -10,26 +10,26 @@
 #include "usart.h"
 #include "remoter.hpp"
 // TODO:电机 id，底盘参数，电机配置，底盘前进平移旋转最大速度，pid 参数，视觉自动跟随 pid 参数
-Chassis::chassis_config _chassis_config{0.0375, 0.160, 0.134, 20.0f}; // 设置物理参数(最大轮速)
+Chassis::chassis_config _chassis_config{0.0375, 0.160, 0.134, 28.0f}; // 设置物理参数(最大轮速)
 Chassis chassis(_chassis_config);
 motor::dji::config_t motor_config{36.0f, 2000, 2000.0f, 200.0f, 8192}; // 初始化配置可随时修改
-VisionControlConfig vision_config{0.27f, 3.0f, 10.0f, 3.0f,
+VisionControlConfig vision_config{0.24f, 3.0f, 10.0f, 3.0f,
     0.45f, // 纵向速度上限 m/s
-    0.75f, // 横向速度上限 m/s
+    1.2f,  // 横向速度上限 m/s
     0.6f, 0.05f, 0.03f};
 constexpr float collect_speed = -20.0f;
 constexpr float button_speed = 0.6f;
 static volatile float exit_search_speed = 0.10f; // m/s，正值表示车尾视角向右
-constexpr float KF = 0.7f;             // 速度前馈系数，可改
-constexpr float STOP_DISTANCE = 0.16f; // 纵向安全保护距离
-constexpr float SLOW_DISTANCE = 0.24f; // 纵向减速距离
+constexpr float KF = 1.0f;                       // 速度前馈系数，可改
+constexpr float STOP_DISTANCE = 0.16f;           // 纵向安全保护距离
+constexpr float SLOW_DISTANCE = 0.24f;           // 纵向减速距离
 // 丢失追踪参数
-constexpr uint64_t COAST_TIME_US = 280000U;
-constexpr float COAST_SPEED = 0.7f;
-constexpr float COAST_MAX_DISTANCE = 0.15f;
+constexpr uint64_t COAST_TIME_US = 600000U;
+constexpr float COAST_SPEED = 0.8f;
+constexpr float COAST_MAX_DISTANCE = 0.3f;
 constexpr float COAST_MIN_POSITION = 0.05f;
 constexpr float COAST_MIN_REL_SPEED = 0.15f;
-constexpr uint64_t COAST_HISTORY_TIMEOUT_US = 80000U;
+constexpr uint64_t COAST_HISTORY_TIMEOUT_US = 600000U;
 
 motor::dji::m2006 roller{};
 static msg::subscriber<ChassisCommand> chassis_sub;
@@ -116,9 +116,9 @@ void chassis_init(bsp::can::handle bus)
 
     // 2.设置 pid 参数
     chassis.motors[0].speed_pid.tune(250.0f, 0.01f, 0.0f);
-    chassis.motors[1].speed_pid.tune(200.0f, 0.01f, 0.0f);
-    chassis.motors[2].speed_pid.tune(150.0f, 0.01f, 0.0f);
-    chassis.motors[3].speed_pid.tune(150.0f, 0.01f, 0.f);
+    chassis.motors[1].speed_pid.tune(250.0f, 0.05f, 0.0f);
+    chassis.motors[2].speed_pid.tune(250.0f, 0.05f, 0.0f);
+    chassis.motors[3].speed_pid.tune(190.0f, 0.01f, 0.0f);
     roller.speed_pid.tune(50.0f, 0.0f, 0.1f);
 
     // 3.修改电机默认配置
@@ -371,7 +371,8 @@ static void manual_control()
     // 松开或通信超时：铲子放下，后门关闭。
     shovel_set_dump(valid && collector_cmd.shovel_dump);
     shovel_update();
-    rear_gate_set_position(valid && collector_cmd.gate_open ? GatePosition::FULL : GatePosition::CLOSED);
+    rear_gate_set_position(
+        valid && collector_cmd.gate_open ? GatePosition::FULL : GatePosition::CLOSED);
 }
 
 // 清理过往跟随记录
@@ -589,6 +590,8 @@ static void auto_exchange(uint64_t now, uint64_t dt)
     const uint32_t age_us = static_cast<uint32_t>(bsp::dwt::timeline_us() - frame.received_us);
 
     apply_forward_protection(v, frame, age_us);
+    reserve_retreat_speed(v, _chassis_config.wheel_radius * _chassis_config.max_wheel_speed,
+        _chassis_config.a + _chassis_config.b);
 
     velocity_debug = v;
 
@@ -605,7 +608,7 @@ static void auto_exchange(uint64_t now, uint64_t dt)
 static void auto_exit(uint64_t now)
 {
     constexpr float align_limit = 0.10f;
-    constexpr float retreat_vy = -0.10f;
+    constexpr float retreat_vy = -0.40f;
     constexpr float center_tolerance = 0.02f;
 
     // 保留退出运动时限，停车后等待 00 或总禁控超时。
@@ -791,7 +794,8 @@ static void update_status_light()
             return;
         }
     }
-    else if ((error_seen || state != RobotState::MANUAL) && uint32_t(now_ms - last_flash_ms) >= 200U)
+    else if ((error_seen || state != RobotState::MANUAL) &&
+             uint32_t(now_ms - last_flash_ms) >= 200U)
     {
         last_flash_ms = now_ms;
         lit = !lit;

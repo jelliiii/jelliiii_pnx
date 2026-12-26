@@ -2,6 +2,8 @@
 #include <cmath>
 #include <cstdint>
 
+static int history_reset_count = 0;
+
 // 由底盘线程独占。向左为正，所有时间均为板上微秒。
 class VelocityHistory
 {
@@ -32,6 +34,7 @@ public:
         if (count && (time <= samples[head].time || time - samples[head].time > 5000))
         {
             clear();
+            history_reset_count++;
         }
         head = (head + 1) % capacity;
         samples[head] = {time, speed};

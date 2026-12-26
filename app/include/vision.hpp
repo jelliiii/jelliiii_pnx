@@ -19,6 +19,8 @@ struct VisionControlConfig
 
     float position_tolerance = 0.5f;
     float angle_tolerance = 0.3f;
+    float kp_retreat = 5.0f;           // 过近时远离兑换框
+    float forward_deadzone_m = 0.008f; // 纵向死区
 };
 
 struct VisionCommand
@@ -114,6 +116,7 @@ private:
 
 AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& config,
     float feedforward_left = 0.0f, float correction_left = 0.0f);
+void reserve_retreat_speed(AutoVelocity& v, float wheel_limit_mps, float arm_m);
 pnxtypes::status vision_start();
 bool vision_read(VisionFrame& output);
 void vision_send(int command);

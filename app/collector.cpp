@@ -19,11 +19,11 @@ constexpr uint32_t min_pulse_us = 900;
 constexpr uint32_t max_pulse_us = 2700;
 constexpr uint32_t initial_pulse_us = 1500;
 
-constexpr uint32_t gate_closed_us = 1000;
-constexpr uint32_t gate_open_us = 1900;
+constexpr uint32_t gate_closed_us = 1200;
+constexpr uint32_t gate_open_us = 2000;
 
 constexpr uint32_t shovel_down_us = 1680;
-constexpr uint32_t shovel_dump_us = 800;
+constexpr uint32_t shovel_dump_us = 750;
 
 uint32_t current_shovel_pulse_us = shovel_down_us;
 uint32_t target_shovel_pulse_us = shovel_down_us;
@@ -76,8 +76,9 @@ void shovel_set_dump(bool dump)
 void rear_gate_set_position(GatePosition position)
 {
     constexpr uint32_t half_us = (gate_open_us + gate_closed_us) / 2U;
-    const uint32_t pulse = position == GatePosition::FULL ? gate_open_us :
-                           position == GatePosition::HALF ? half_us : gate_closed_us;
+    const uint32_t pulse = position == GatePosition::FULL   ? gate_open_us
+                           : position == GatePosition::HALF ? half_us
+                                                            : gate_closed_us;
     bsp::pwm::set_pulse_width_us(servo_timer, gate_channel, pulse);
 }
 

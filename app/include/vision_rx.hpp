@@ -7,8 +7,8 @@
 // 已解码的业务快照。图像时钟用于帧间差分，板上时钟用于判断剩余时效。
 struct VisionFrame
 {
-    static constexpr uint32_t max_frame_age_us = 175'000U;
-    static constexpr uint32_t rx_timeout_us = 175'000U;
+    static constexpr uint32_t max_frame_age_us = 150'000U;
+    static constexpr uint32_t rx_timeout_us = 150'000U;
 
     uint64_t received_us{};
     uint32_t sequence{};
