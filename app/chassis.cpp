@@ -46,10 +46,10 @@ VisionControlConfig vision_config{exchange_long_distance, 3.0f, 10.0f, 3.0f,
     0.45f, // 纵向速度上限 m/s
     1.2f,  // 横向速度上限 m/s
     0.6f, 0.05f, 0.03f};
-// 滚筒转速大小（rad/s），方向由收集、反转按键决定。上电沿用原来的快速档。
+// 滚筒转速大小（rad/s），方向由收集、反转按键决定。上电默认左键慢档。
 static volatile float roller_slow_speed = 20.0f;
 static volatile float roller_fast_speed = 28.0f;
-static bool roller_fast = true;
+static bool roller_fast = false;
 constexpr float KF = 1.1f;             // 速度前馈系数，可改
 constexpr float STOP_DISTANCE = 0.16f; // 纵向安全保护距离
 constexpr float SLOW_DISTANCE = 0.24f; // 纵向减速距离
@@ -128,6 +128,7 @@ enum class ExchangeMode : uint8_t
 // 保留快慢模式，可在兑换前调试修改。L1/L2 只控制铲子。
 static volatile ExchangeMode exchange_mode = ExchangeMode::FAST;
 static bool shovel_locked = false;
+static bool roller_holds_shovel = false;
 static bool wait_triangle_release = false;
 constexpr uint64_t SLOW_EXCHANGE_US = 60'000'000ULL;
 constexpr uint64_t FIELD_LIMIT_US = 60'000'000ULL; // RFID 总禁控保护，独立于卸矿计时
@@ -166,6 +167,7 @@ static ExchangeGate exchange_gate{};
 
 void shovel_set_dump(bool dump);
 void shovel_update();
+bool shovel_down_ready();
 pnxtypes::status collector_init(bsp::can::handle bus);
 
 void chassis_init(bsp::can::handle bus)
@@ -265,6 +267,46 @@ static void reset_control(RobotState next, uint64_t now)
     state = next;
 }
 
+// 松开滚筒键后仍可能滑转。仅用新反馈确认停稳，失联时继续禁止抬铲。
+static void update_roller_hold(bool new_feedback)
+{
+    static uint64_t stopped_since = 0;
+    static uint64_t last_feedback = 0;
+    constexpr float stop_speed = 0.3f; // rad/s
+    constexpr uint32_t stop_hold_us = 50'000U;
+    if (roller.motor_mode == motor::mode::vel)
+    {
+        roller_holds_shovel = true;
+        stopped_since = 0;
+        return;
+    }
+    if (!roller_holds_shovel)
+    {
+        return;
+    }
+    if (roller.motor_state != motor::state::online || !std::isfinite(roller.fdb.velocity) ||
+        std::fabs(roller.fdb.velocity) >= stop_speed)
+    {
+        stopped_since = 0;
+        return;
+    }
+    if (new_feedback)
+    {
+        const auto now = bsp::dwt::timeline_us();
+        // 反馈中断的时间不计入连续静止时间。
+        if (!stopped_since || now - last_feedback > 10'000U)
+        {
+            stopped_since = now;
+        }
+        last_feedback = now;
+        if (now - stopped_since >= stop_hold_us)
+        {
+            roller_holds_shovel = false;
+            stopped_since = 0;
+        }
+    }
+}
+
 // 更新状态
 static bool update_state()
 {
@@ -339,7 +381,11 @@ static bool update_state()
     // 开始 RFID 当拍已在上方切换，兑换和退出全程沿用扫码前的自锁状态。
     if (received && state == RobotState::MANUAL)
     {
-        // 仅忽略跨过结束时刻的 L2 长按，正常手动选档不需要额外松键。
+        // 滚筒运转时的抬铲请求不能在停转后补执行。
+        if (roller_holds_shovel && cmd.l2)
+        {
+            wait_l2_release = true;
+        }
         if (!cmd.l2)
         {
             wait_l2_release = false;
@@ -438,7 +484,7 @@ static void apply_forward_protection(AutoVelocity& v, const VisionFrame& frame, 
 }
 
 // 手动模式
-static void manual_control()
+static bool manual_control()
 {
     chassis.set_chassis_vel(cmd.vx, cmd.vy, cmd.wz);
 
@@ -451,23 +497,23 @@ static void manual_control()
     roller.cmd = {};
     roller.motor_mode = motor::mode::relax;
 
-    const float speed = roller_fast ? roller_fast_speed : roller_slow_speed;
-    if (valid && (collector_cmd.collect || collector_cmd.anticollect) &&
-        roller.motor_state == motor::state::online && std::isfinite(speed) && speed > 0.0f)
+    if (received && valid)
     {
-        roller.motor_mode = motor::mode::vel;
-        roller.cmd.velocity = collector_cmd.collect ? -speed : speed;
+        if (roller_holds_shovel && collector_cmd.shovel_dump)
+        {
+            wait_triangle_release = true;
+        }
+        else if (!collector_cmd.shovel_dump)
+        {
+            wait_triangle_release = false;
+        }
     }
+    const bool lift = shovel_locked || (valid && !wait_triangle_release && collector_cmd.shovel_dump);
+    shovel_set_dump(!roller_holds_shovel && lift);
 
-    // 三角键由另一条消息发布，单独确认松开，避免旧指令在解禁时抬铲。
-    if (received && valid && !collector_cmd.shovel_dump)
-    {
-        wait_triangle_release = false;
-    }
-    shovel_set_dump(
-        shovel_locked || (valid && !wait_triangle_release && collector_cmd.shovel_dump));
     rear_gate_set_position(
         valid && collector_cmd.gate_open ? GatePosition::FULL : GatePosition::CLOSED);
+    return valid && (collector_cmd.collect || collector_cmd.anticollect);
 }
 
 // 清理过往跟随记录
@@ -1079,7 +1125,7 @@ void chassis_thread_entry(ULONG thread_input)
     state = RobotState::MANUAL;
     while (1)
     {
-        chassis.chassis_motor_manager.update_feedback(roller);
+        update_roller_hold(chassis.chassis_motor_manager.update_feedback(roller));
         const bool control_enabled = update_state();
         const auto previous_generation = frame.generation;
         const auto previous_status = frame.status;
@@ -1132,11 +1178,12 @@ void chassis_thread_entry(ULONG thread_input)
             }
         }
         chassis.select_wheel_limit(state != RobotState::MANUAL);
+        bool run_roller = false;
         if (control_enabled)
         {
             if (state == RobotState::MANUAL)
             {
-                manual_control();
+                run_roller = manual_control();
             }
             else
             {
@@ -1145,6 +1192,15 @@ void chassis_thread_entry(ULONG thread_input)
         }
         // 每拍只走一步，模式切换和等待摇杆回中期间也保持铲子目标。
         shovel_update();
+        // 正反转共用互锁。未启动时同时要求抬铲和滚动，优先抬铲。
+        const float speed = roller_fast ? roller_fast_speed : roller_slow_speed;
+        if (run_roller &&
+            roller.motor_state == motor::state::online && std::isfinite(speed) && speed > 0.0f &&
+            shovel_down_ready())
+        {
+            roller.motor_mode = motor::mode::vel;
+            roller.cmd.velocity = collector_cmd.collect ? -speed : speed;
+        }
 
         // 先完成本拍状态切换，避免卸矿达标时又发一次兑换请求。找卡期间继续请求退出码。
         if (vision_init == pnxtypes::status::ok)

@@ -1,4 +1,5 @@
 #include "bsp_pwm.hpp"
+#include "bsp_dwt.hpp"
 #include "m2006.hpp"
 #include "chassis.hpp"
 #include "exchange_gate.hpp"
@@ -33,6 +34,12 @@ static volatile uint32_t gate_shake_interval_us = 50'000U; // 每档保持时间
 constexpr uint32_t shovel_down_us = 1630;
 constexpr uint32_t shovel_dump_us = 780;
 
+// 无位置传感器，落下脉宽连续输出一段时间后才放行滚筒。
+constexpr uint32_t shovel_settle_us = 150'000U;
+constexpr uint32_t shovel_startup_us = 1'000'000U;
+bool servo_ready = false;
+uint64_t shovel_down_since = 0;
+uint64_t servo_started_us = 0;
 uint32_t current_shovel_pulse_us = shovel_down_us;
 uint32_t target_shovel_pulse_us = shovel_down_us;
 // 铲子调用移动的步长 (单位：微秒)，可更改
@@ -42,6 +49,8 @@ constexpr uint32_t STEP_US = 1;
 
 pnxtypes::status collector_init(bsp::can::handle bus)
 {
+    servo_ready = false;
+    shovel_down_since = 0;
     //  两个舵机共用 TIM1 的 20 ms 周期。
     auto result = bsp::pwm::set_period_us(servo_timer, servo_period_us);
     if (result != status::ok)
@@ -73,6 +82,8 @@ pnxtypes::status collector_init(bsp::can::handle bus)
         bsp::pwm::stop(servo_timer.instance, shovel_channel);
     }
 
+    servo_ready = result == status::ok;
+    servo_started_us = bsp::dwt::timeline_us();
     return result;
 }
 
@@ -132,6 +143,21 @@ void shovel_update()
         }
     }
 
-    // 真正写入底层寄存器
-    bsp::pwm::set_pulse_width_us(servo_timer, shovel_channel, current_shovel_pulse_us);
+    const auto result =
+        bsp::pwm::set_pulse_width_us(servo_timer, shovel_channel, current_shovel_pulse_us);
+    if (result != status::ok || current_shovel_pulse_us != shovel_down_us)
+    {
+        shovel_down_since = 0;
+    }
+    else if (!shovel_down_since)
+    {
+        shovel_down_since = bsp::dwt::timeline_us();
+    }
+}
+
+bool shovel_down_ready()
+{
+    const auto now = bsp::dwt::timeline_us();
+    return servo_ready && target_shovel_pulse_us == shovel_down_us && shovel_down_since &&
+           now - servo_started_us >= shovel_startup_us && now - shovel_down_since >= shovel_settle_us;
 }
