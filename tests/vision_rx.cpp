@@ -66,9 +66,9 @@ void check_timing()
     rx.push(sample.data(), sample.size(), 67000);
     rx.push(wrapped.data(), wrapped.size(), 100000);
     assert(f.sequence == 2 && f.received_us == 34000);
-    // 61 ms 相机年龄 + 2 ms 传输预算，剩余 112 ms。
-    assert(f.fresh(145999) && !f.fresh(146000));
-    assert(f.communication_alive(208999) && !f.communication_alive(209000));
+    // 61 ms 相机年龄 + 2 ms 传输预算，剩余 87 ms。
+    assert(f.fresh(120999) && !f.fresh(121000));
+    assert(f.communication_alive(183999) && !f.communication_alive(184000));
     rx.push(wrapped.data(), wrapped.size(), 300000);
     assert(!f.fresh(300000));
     const auto resumed = track(300565);
@@ -120,7 +120,7 @@ void check_continuity()
     lost.back() = 0xA7;
     rx.push(lost.data(), lost.size(), 100000);
     assert(f.status == 2 && f.dx == 0 && f.dy == 0 && f.dyaw == 0);
-    assert(f.fresh(272999) && !f.fresh(273000));
+    assert(f.fresh(247999) && !f.fresh(248000));
     rx.push(reboot.data(), reboot.size(), 103000);
     assert(f.image_time_us == 42 && f.fresh(103000));
 }

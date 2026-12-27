@@ -21,6 +21,9 @@ struct VisionControlConfig
     float angle_tolerance = 0.3f;
     float kp_retreat = 5.0f;           // 过近时远离兑换框
     float forward_deadzone_m = 0.008f; // 纵向死区
+    float left_deadzone_m = 0.015f;
+    bool project_yaw = true;
+    float yaw_deadzone_rad = 0.015f; // 兑换默认转向死区，找卡时单独设置
 };
 
 struct VisionCommand
@@ -41,11 +44,46 @@ struct AutoVelocity
     bool arrived;    // 满足开门条件
     bool can_unload; // 可以继续保持开门
 };
+
+// 仅供退出码跟随短暂失锁使用，截止时间不能被后续无效包延长。
+struct ExitDecay
+{
+    static constexpr uint64_t duration_us = 90000;
+    uint64_t start_us{}, end_us{};
+    AutoVelocity initial{};
+
+    void record(const VisionFrame& frame, uint64_t now, const AutoVelocity& command)
+    {
+        const auto age = frame.total_age_us(now);
+        start_us = end_us = now;
+        if (age >= VisionFrame::max_frame_age_us)
+            return;
+        const auto remaining = VisionFrame::max_frame_age_us - age;
+        end_us += remaining < duration_us ? remaining : duration_us;
+        initial = command;
+    }
+
+    bool apply(uint64_t now, AutoVelocity& out) const
+    {
+        if (now < start_us || now >= end_us)
+            return false;
+        const float t = float(now - start_us) / float(end_us - start_us);
+        const float factor = 1.0f - t * t;
+        out = {};
+        out.left = initial.left * factor;
+        out.forward = initial.forward * factor;
+        out.yaw = initial.yaw * factor;
+        return true;
+    }
+};
+
 enum class FollowState
 {
     LOST,
     TRACKING,
-    COAST
+    COAST,
+    WAIT_REVERSE,
+    REVERSE_SEARCH
 };
 
 struct FollowContext
@@ -68,6 +106,26 @@ struct FollowContext
 
     float coast_direction = 0.0f;
     float coast_distance = 0.0f;
+    uint64_t wait_start_us = 0;
+    uint64_t reverse_start_us = 0;
+    float reverse_distance = 0.0f;
+};
+
+constexpr float MAX_TARGET_SPEED = 0.5f; // 兑换框最大水平速度 m/s
+
+constexpr float MAX_RAW_SPEED = 1.2f; // 速度估计异常上限 m/s
+
+struct PositionFilter
+{
+    static constexpr float noise_m = 0.012f; // 两帧测距差、轮滑和时间对齐误差余量
+    static constexpr uint32_t hold_us = 40000U;
+
+    VisionFrame reference{};
+    uint32_t sequence{}, rejects{};
+    float residual_m{}, limit_m{};
+    bool accepted{}, locked{}, history_missing{};
+
+    bool update(const VisionFrame& frame, const VelocityHistory& history);
 };
 
 class TargetVelocityEstimator

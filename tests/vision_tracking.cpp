@@ -24,7 +24,7 @@ int main()
     f.status = 1;
     f.sequence = 1;
     f.received_us = 380000;
-    f.age_ms = 78;
+    f.age_ms = 77; // 加上 2 ms 传输和当前 1 ms 校准，共 80 ms
     f.image_time_us = UINT32_MAX - 9999;
     TargetVelocityEstimator e;
     assert(e.update(f, h) == 0 && !e.valid);
@@ -40,12 +40,21 @@ int main()
     e.filtered_velocity = 0.5f;
     e.predict(f, h, 400000, 0);
     assert(e.prediction_used && near(e.correction_left, 0.0056f));
+    e.predict(f, h, 420000, 0);
+    assert(e.prediction_used && near(e.correction_left, 0.00325f));
+    const float at100 = e.correction_left;
+    e.predict(f, h, 421000, 0);
+    assert(e.prediction_used && std::fabs(e.correction_left - at100) < 0.0002f);
+    e.predict(f, h, 440000, 0);
+    assert(!e.prediction_used && e.correction_left == 0);
+    e.predict(f, h, 400000, 0.25f);
+    assert(near(e.correction_left, 0.0028f));
+    e.predict(f, h, 400000, 0);
     e.filtered_velocity = saved;
     assert(near(e.predicted_dy, f.dy - e.correction_left));
     e.predict(f, h, 400000, 0.5f);
     assert(!e.prediction_used && e.correction_left == 0);
-    e.predict(f, h, 421000, 0);
-    assert(!e.prediction_used);
+
     f.sequence++;
     f.received_us += 20000;
     f.image_time_us += 20000;

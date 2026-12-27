@@ -10,7 +10,6 @@
 #include "gpio.h"
 
 extern "C" void SystemClock_Config(void);
-extern "C" void PeriphCommonClock_Config(void);
 
 int main(void)
 {

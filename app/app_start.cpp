@@ -2,6 +2,7 @@
 #include "bsp_can.hpp"
 #include "bsp_dwt.hpp"
 #include "topic.hpp"
+#include "heading.hpp"
 
 static TX_THREAD shoot_thread;
 static uint8_t shoot_thread_stack[4096];
@@ -58,6 +59,7 @@ extern "C" void app_start()
         return;
     }
     bsp::dwt::init();
+    heading::start();
     ps2_task_start();
     // shoot_task_start();
     // dr16_task_start();

@@ -8,7 +8,11 @@ struct ChassisCommand
     float wz;
     bool forward;
     bool backward;
+    bool left;
+    bool right;
     bool r1 = false;
+    bool l1 = false;
+    bool l2 = false;
     bool valid = false;
     uint32_t time_us = 0;
 };

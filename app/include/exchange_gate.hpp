@@ -9,13 +9,14 @@ enum class GatePosition : uint8_t
     FULL
 };
 void rear_gate_set_position(GatePosition position);
+void rear_gate_shake(uint32_t elapsed_us); // 后半程累计全开时间
 
 struct ExchangeGate
 {
-    static constexpr float distance_tolerance_m = 0.015f; // 允许比目标距离远 1 cm（纵向距离）
-    static constexpr float center_m = 0.05f;              // 连续居中才全开（偏离 3cm 以内）
-    static constexpr float half_m = 0.06f;                // 全开后超过此偏差退回半开
-    static constexpr uint32_t confirm_us = 250'000U;      // 持续超过 300ms 就算有效
+    static constexpr float distance_tolerance_m = 0.015f; // 允许比目标距离远 1.5 cm（纵向距离）
+    static constexpr float center_m = 0.05f;              // 连续居中才全开（偏离 5cm 以内）
+    static constexpr float half_m = 0.06f;                // 从关闭进入半开的偏差阈值
+    static constexpr uint32_t confirm_us = 250'000U;      // 持续达到 250ms 就算有效
     static_assert(half_m >= center_m);
 
     GatePosition position = GatePosition::CLOSED;
@@ -60,7 +61,9 @@ struct ExchangeGate
         else
         {
             centered = false;
-            if (offset > half_m && uint32_t(now - tracking_start) >= confirm_us)
+            // 超出全开范围立即结束全开，原有半开触发条件保留。
+            if (position == GatePosition::FULL ||
+                (offset > half_m && uint32_t(now - tracking_start) >= confirm_us))
             {
                 position = GatePosition::HALF;
             }

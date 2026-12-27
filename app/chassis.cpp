@@ -9,24 +9,59 @@
 #include "tx_api.h"
 #include "usart.h"
 #include "remoter.hpp"
+
+// 退出码对位参数，单位 cm，可在线调整。x 为纵向，y 为横向。
+static volatile float exit_distance = 148.75f; // 纵向目标，1435～1540 mm
+static volatile float error_x = 5.25f;         // 纵向容差及找卡往返半幅
+static volatile float exit_distance_y = 0.0f;  // 横向目标，4 mm
+static volatile float error_y = 1.00f;         // 横向容差，允许 -6～14 mm
+
+// 仅搜索退出码时向车头左侧横移。计时单位为微秒，速度单位为 m/s。
+static volatile uint32_t exit_search_limit_us = 10'000'000U;
+static volatile float exit_search_speed = 0.40f;
+
+// 识别退出码后，视觉对位和小范围往返分别限速。速度单位为 m/s。
+static volatile float rfid_max_forward_speed = 0.30f;
+static volatile float rfid_max_left_speed = 0.30f;
+static volatile float rfid_scan_forward_speed = 0.05f;
+static volatile float rfid_scan_left_speed = 0.12f;
+static volatile float rfid_yaw_deadzone_deg = 0.25f; // 视觉纠偏死区，单位为度
+
 // TODO:电机 id，底盘参数，电机配置，底盘前进平移旋转最大速度，pid 参数，视觉自动跟随 pid 参数
-Chassis::chassis_config _chassis_config{0.0375, 0.160, 0.134, 28.0f}; // 设置物理参数(最大轮速)
+Chassis::chassis_config _chassis_config{
+    0.0375f, 0.160f, 0.134f,
+    23.0f, // manual_max_wheel_speed 手动最大轮速 rad/s
+    28.0f  // vision_max_wheel_speed 视觉兑换、短时追踪和退出最大轮速 rad/s
+};
 Chassis chassis(_chassis_config);
-motor::dji::config_t motor_config{36.0f, 2000, 2000.0f, 200.0f, 8192}; // 初始化配置可随时修改
-VisionControlConfig vision_config{0.24f, 3.0f, 10.0f, 3.0f,
+motor::dji::config_t motor_config{36.0f, 2000, 2000.0f, 800.0f, 8192}; // 初始化配置可随时修改
+// 视觉兑换距离（m）。手动按上选小球、按下选沙包，上电默认沙包。
+static volatile float exchange_short_distance = 0.224f;
+static volatile float exchange_long_distance = 0.256f;
+static bool exchange_short = false;
+// 沙包档首次找框，围绕扫码时的朝向往返扫视。任一参数设为 0 停用。
+static volatile float bag_scan_angle_deg = 60.0f; // 单侧角度
+static volatile float bag_scan_speed = 1.9f;      // rad/s
+VisionControlConfig vision_config{exchange_long_distance, 3.0f, 10.0f, 3.0f,
     0.45f, // 纵向速度上限 m/s
     1.2f,  // 横向速度上限 m/s
     0.6f, 0.05f, 0.03f};
-constexpr float collect_speed = -20.0f;
-constexpr float button_speed = 0.6f;
-static volatile float exit_search_speed = 0.10f; // m/s，正值表示车尾视角向右
-constexpr float KF = 1.0f;                       // 速度前馈系数，可改
-constexpr float STOP_DISTANCE = 0.16f;           // 纵向安全保护距离
-constexpr float SLOW_DISTANCE = 0.24f;           // 纵向减速距离
+// 滚筒转速大小（rad/s），方向由收集、反转按键决定。上电沿用原来的快速档。
+static volatile float roller_slow_speed = 20.0f;
+static volatile float roller_fast_speed = 28.0f;
+static bool roller_fast = true;
+constexpr float KF = 1.1f;             // 速度前馈系数，可改
+constexpr float STOP_DISTANCE = 0.16f; // 纵向安全保护距离
+constexpr float SLOW_DISTANCE = 0.24f; // 纵向减速距离
 // 丢失追踪参数
-constexpr uint64_t COAST_TIME_US = 600000U;
+constexpr uint64_t COAST_TIME_US = 2000000U;
 constexpr float COAST_SPEED = 0.8f;
-constexpr float COAST_MAX_DISTANCE = 0.3f;
+constexpr float COAST_MAX_DISTANCE = 1.5f;
+// 短追结束后等待，再沿相反方向搜索一次。时间、距离任一到限即停。
+static volatile uint32_t reverse_wait_us = 6'000'000U;
+static volatile uint32_t reverse_time_us = 2'000'000U;
+static volatile float reverse_speed = 0.50f;        // m/s，填写正值
+static volatile float reverse_max_distance = 1.50f; // m
 constexpr float COAST_MIN_POSITION = 0.05f;
 constexpr float COAST_MIN_REL_SPEED = 0.15f;
 constexpr uint64_t COAST_HISTORY_TIMEOUT_US = 600000U;
@@ -45,10 +80,18 @@ static VisionFrame frame{};
 bool vision_fresh_debug = false;
 float vision_age_ms = 0.0f;
 volatile uint8_t auto_debug = 0;
+
+struct FollowDiagnostics
+{
+    uint32_t loop_us{}, peak_loop_us{}, history_resets{}, rejected_frames{}, missing_history{};
+};
+
+volatile FollowDiagnostics follow_diag{};
 AutoVelocity velocity_debug{};
 // 兑换框速度估计器
 static TargetVelocityEstimator target_estimator{};
 static VelocityHistory velocity_history{};
+static PositionFilter position_filter{};
 float vision_total_age_ms = 0.0f; // 含视觉处理及串口传输预算
 static float target_left_velocity = 0.0f;
 static float chassis_left_velocity = 0.0f;
@@ -65,6 +108,8 @@ struct motor_cp
 
 motor_cp copy[4];
 float feedback_age[4];
+float chassis_feedback[3];
+float iout[4];
 
 enum class RobotState : uint8_t
 {
@@ -75,30 +120,48 @@ enum class RobotState : uint8_t
 
 static RobotState state = RobotState::MANUAL;
 
-constexpr uint64_t AUTO_TIME_US = 60'000'000ULL; // 自动跟随 60 s
-constexpr uint64_t EXIT_LIMIT_US = 10'000'000ULL;
-constexpr uint64_t FIELD_LIMIT_US = AUTO_TIME_US + EXIT_LIMIT_US;
+enum class ExchangeMode : uint8_t
+{
+    FAST,
+    SLOW
+};
+// 保留快慢模式，可在兑换前调试修改。L1/L2 只控制铲子。
+static volatile ExchangeMode exchange_mode = ExchangeMode::FAST;
+static bool shovel_locked = false;
+static bool wait_triangle_release = false;
+constexpr uint64_t SLOW_EXCHANGE_US = 60'000'000ULL;
+constexpr uint64_t FIELD_LIMIT_US = 60'000'000ULL; // RFID 总禁控保护，独立于卸矿计时
 static uint64_t field_start_us = 0;
-constexpr uint64_t UNLOAD_TIME_US = 20'000'000ULL;
-constexpr uint64_t CONFIRM_US = 300'000ULL; // 300ms
+// 快模式累计全开时间（µs），进入兑换时按档位锁定本轮时长。
+static volatile uint32_t ball_unload_time_us = 7'000'000U; // 上键，小球
+static volatile uint32_t bag_unload_time_us = 15'000'000U; // 下键，沙包
+static uint32_t unload_target_us = 0;
+// 累计全开时间中前段不抖动的比例 x，剩余 1-x 抖动。0 全程抖动，1 不抖动。
+static volatile float unload_steady_ratio = 0.2f;
+static int8_t scan_direction = 0; // 0 先到中心，随后交替接近两个端点
+static uint32_t exit_card_sequence = 0;
+static uint64_t exit_search_elapsed_us = 0;
 
 static uint64_t auto_start_us = 0;
 static uint64_t unload_time_us = 0;
-static uint64_t confirm_start_us = 0;
 static uint64_t last_update_us = 0;
 
 enum class ExitPhase : uint8_t
 {
     SEARCH_RIGHT,
-    ALIGN,
-    RETREAT,
-    STOPPED
+    SEEK_RFID,
+    STOPPED, // 故障停车，禁止自动恢复
+    WAIT_TAG // 横移到限，原地等待有效退出码
 };
 
+static ExitDecay exit_decay{};
 static ExitPhase exit_phase = ExitPhase::STOPPED;
 static bool field_locked = false;
+static bool bag_search = false;
+static bool bag_origin_valid = false;
+static float bag_origin = 0.0f;
+static int8_t bag_direction = 1;
 static bool wait_neutral = false;
-static bool confirming = false;
 static ExchangeGate exchange_gate{};
 
 void shovel_set_dump(bool dump);
@@ -115,17 +178,17 @@ void chassis_init(bsp::can::handle bus)
     chassis.chassis_motor_manager.register_motor(roller, bus, 0x201);
 
     // 2.设置 pid 参数
-    chassis.motors[0].speed_pid.tune(250.0f, 0.01f, 0.0f);
-    chassis.motors[1].speed_pid.tune(250.0f, 0.05f, 0.0f);
-    chassis.motors[2].speed_pid.tune(250.0f, 0.05f, 0.0f);
-    chassis.motors[3].speed_pid.tune(190.0f, 0.01f, 0.0f);
+    chassis.motors[0].speed_pid.tune(250.0f, 0.12f, 0.0f);
+    chassis.motors[1].speed_pid.tune(265.0f, 0.14f, 0.0f);
+    chassis.motors[2].speed_pid.tune(265.0f, 0.14f, 0.0f);
+    chassis.motors[3].speed_pid.tune(250.0f, 0.1f, 0.0f);
     roller.speed_pid.tune(50.0f, 0.0f, 0.1f);
 
     // 3.修改电机默认配置
     for (auto& m : chassis.motors)
     {
         m.set_config(motor_config);
-        m.speed_pid.max_iout = 200.0f;
+        m.speed_pid.max_iout = 1000.0f;
         m.motor_mode = motor::mode::relax;
         m.cmd.velocity = 0.0f;
     }
@@ -151,9 +214,10 @@ void chassis_init(bsp::can::handle bus)
 // 安全停车
 static void safe_stop()
 {
+    exit_decay = {};
     chassis.set_chassis_vel(0.0f, 0.0f, 0.0f);
+    velocity_debug = {};
     exchange_gate = {};
-    confirming = false;
     rear_gate_set_position(GatePosition::CLOSED);
 }
 
@@ -164,23 +228,39 @@ static void reset_control(RobotState next, uint64_t now)
     roller.cmd = {};
     roller.motor_mode = motor::mode::relax;
 
-    shovel_set_dump(false);
-    shovel_update();
+    // 模式切换或遥控失联只取消三角键的临时抬铲，保留自锁。
+    shovel_set_dump(shovel_locked);
 
-    // 清除视觉速度估计
+    // 控制状态单独重置，观测按视觉帧连续性维护。
     follow = {};
-
-    target_estimator.reset();
-
-    target_left_velocity = 0.0f;
-    chassis_left_velocity = 0.0f;
-
     velocity_debug = {};
     // 重置自动控制计时
+    bag_search = next == RobotState::EXCHANGE && field_locked && !exchange_short;
+    bag_direction = 1;
+    bag_origin_valid = bag_search && heading::read_yaw(bag_origin);
     auto_start_us = now;
     last_update_us = now;
-    unload_time_us = 0;
+    if (next == RobotState::EXCHANGE)
+    {
+        // 进入兑换时只取一次，跟随与后门共用本轮距离。
+        unload_target_us = exchange_short ? ball_unload_time_us : bag_unload_time_us;
+        const float distance = exchange_short ? exchange_short_distance : exchange_long_distance;
+        if (std::isfinite(distance) && distance > STOP_DISTANCE)
+        {
+            vision_config.distance = distance;
+        }
+    }
+    if (next != RobotState::EXIT)
+    {
+        unload_time_us = 0;
+    }
 
+    scan_direction = 0;
+    exit_search_elapsed_us = 0;
+    if (next == RobotState::EXIT)
+    {
+        exit_card_sequence = rfid::read().sequence;
+    }
     exit_phase = next == RobotState::EXIT ? ExitPhase::SEARCH_RIGHT : ExitPhase::STOPPED;
     state = next;
 }
@@ -189,24 +269,49 @@ static void reset_control(RobotState next, uint64_t now)
 static bool update_state()
 {
     static bool armed = false;
+    static bool wait_l2_release = false;
 
     const bool received = chassis_sub.read(cmd) == pnxtypes::status::ok;
 
     const uint64_t now = bsp::dwt::timeline_us();
 
     // RFID 服务仅在整块数据全为 01 或全为 00 时改变许可，离开卡后保持。
-    // 总禁控计时跨越 EXCHANGE 和 EXIT，视觉异常或退出停车也不能阻止解禁。
+    // RFID 只按本轮首次禁控计时。切到搜码、找卡或故障停车都不重置计时。
     if (field_locked && now - field_start_us >= FIELD_LIMIT_US)
     {
         remotes::set_enabled(true);
     }
     const bool locked = !remotes::enabled();
-    if (locked != field_locked)
+    // 仅 R1 单独启动的慢模式使用本阶段计时，不能提前结束 RFID 禁控。
+    const bool slow_done = !field_locked && !locked && state == RobotState::EXCHANGE &&
+                           exchange_mode == ExchangeMode::SLOW &&
+                           now - auto_start_us >= SLOW_EXCHANGE_US;
+    // R1 启动时遥控本就允许，另查新读到的结束卡，排除进入退出阶段前的旧快照。
+    bool finish_card = false;
+    if (!field_locked && !locked && state == RobotState::EXIT)
+    {
+        const auto card = rfid::read();
+        finish_card =
+            card.sequence != exit_card_sequence && std::all_of(card.data.begin(), card.data.end(),
+                                                       [](uint8_t b)
+                                                       {
+                                                           return b == 0;
+                                                       });
+    }
+    if (locked != field_locked || slow_done || finish_card)
     {
         field_locked = locked;
         if (locked)
         {
             field_start_us = now;
+            wait_triangle_release = true;
+        }
+        else
+        {
+            // 结束卡或计时到期先解锁，reset_control 按原舵机步长放铲。
+            shovel_locked = false;
+            wait_l2_release = cmd.l2;
+            wait_triangle_release = true;
         }
         armed = false;
         wait_neutral = !locked;
@@ -216,18 +321,12 @@ static bool update_state()
 
     if (field_locked)
     {
-        // 场地禁控期间忽略摇杆及 R1，重复读到 01 不重启计时。
-        if (state == RobotState::EXCHANGE && now - auto_start_us >= AUTO_TIME_US)
-        {
-            reset_control(RobotState::EXIT, now);
-            vision_send(1);
-            return false;
-        }
         return true;
     }
 
     // 遥控器无效或超过100ms没有更新
-    if (!cmd.valid || uint32_t(now - cmd.time_us) >= 100000U)
+    const bool fresh = cmd.valid && uint32_t(now - cmd.time_us) < 100000U;
+    if (!fresh)
     {
         armed = false;
 
@@ -236,11 +335,38 @@ static bool update_state()
         return false;
     }
 
-    // 扫到 00 后先停车，等一条新的回中指令再交还手动控制。
+    // 手动阶段 L2 抬铲自锁、L1 放下解锁。两键同按或松开时保持原值。
+    // 开始 RFID 当拍已在上方切换，兑换和退出全程沿用扫码前的自锁状态。
+    if (received && state == RobotState::MANUAL)
+    {
+        // 仅忽略跨过结束时刻的 L2 长按，正常手动选档不需要额外松键。
+        if (!cmd.l2)
+        {
+            wait_l2_release = false;
+        }
+        if (!wait_l2_release && cmd.l1 != cmd.l2)
+        {
+            shovel_locked = cmd.l2;
+        }
+    }
+
+    // 上下键只选距离，松开或同时按下保持原档。
+    if (received && state == RobotState::MANUAL && cmd.forward != cmd.backward)
+    {
+        exchange_short = cmd.forward;
+    }
+
+    // 左键选慢档，右键选快档。松开或两键同按时保持原档。
+    if (received && state == RobotState::MANUAL && cmd.left != cmd.right)
+    {
+        roller_fast = cmd.right;
+    }
+
+    // 扫到 00 或计时结束后先停车，等一条新的回中指令再交还手动控制。
     if (wait_neutral)
     {
-        if (received && !cmd.r1 && !cmd.forward && !cmd.backward && cmd.vx == 0.0f &&
-            cmd.vy == 0.0f && cmd.wz == 0.0f)
+        shovel_set_dump(shovel_locked); // 底盘等回中时也接受手动铲子指令
+        if (received && !cmd.r1 && cmd.vx == 0.0f && cmd.vy == 0.0f && cmd.wz == 0.0f)
         {
             wait_neutral = false;
             armed = true;
@@ -270,24 +396,6 @@ static bool update_state()
     }
 
     return true;
-}
-
-// 持续确认函数
-static bool confirmed(bool aligned, uint64_t now)
-{
-    if (!aligned)
-    {
-        confirming = false;
-        return false;
-    }
-
-    if (!confirming)
-    {
-        confirming = true;
-        confirm_start_us = now;
-    }
-
-    return now - confirm_start_us >= CONFIRM_US;
 }
 
 // 纵向安全保护函数
@@ -332,23 +440,9 @@ static void apply_forward_protection(AutoVelocity& v, const VisionFrame& frame, 
 // 手动模式
 static void manual_control()
 {
-    // if (chassis_sub.available())
-    // {
-    if (cmd.forward)
-    {
-        chassis.set_chassis_vel(0, button_speed, 0);
-    }
-    else if (cmd.backward)
-    {
-        chassis.set_chassis_vel(0, -button_speed, 0);
-    }
-    else
-    {
-        chassis.set_chassis_vel(cmd.vx, cmd.vy, cmd.wz);
-    }
-    // }
+    chassis.set_chassis_vel(cmd.vx, cmd.vy, cmd.wz);
 
-    collector_sub.read(collector_cmd);
+    const bool received = collector_sub.read(collector_cmd) == pnxtypes::status::ok;
     // 读取 topic 之后再取时间，避免把新消息误判成超时。
     const uint32_t now_us = static_cast<uint32_t>(bsp::dwt::timeline_us());
 
@@ -357,20 +451,21 @@ static void manual_control()
     roller.cmd = {};
     roller.motor_mode = motor::mode::relax;
 
-    if (valid && collector_cmd.collect && roller.motor_state == motor::state::online)
+    const float speed = roller_fast ? roller_fast_speed : roller_slow_speed;
+    if (valid && (collector_cmd.collect || collector_cmd.anticollect) &&
+        roller.motor_state == motor::state::online && std::isfinite(speed) && speed > 0.0f)
     {
         roller.motor_mode = motor::mode::vel;
-        roller.cmd.velocity = collect_speed;
-    }
-    else if (valid && collector_cmd.anticollect && roller.motor_state == motor::state::online)
-    {
-        roller.motor_mode = motor::mode::vel;
-        roller.cmd.velocity = -collect_speed;
+        roller.cmd.velocity = collector_cmd.collect ? -speed : speed;
     }
 
-    // 松开或通信超时：铲子放下，后门关闭。
-    shovel_set_dump(valid && collector_cmd.shovel_dump);
-    shovel_update();
+    // 三角键由另一条消息发布，单独确认松开，避免旧指令在解禁时抬铲。
+    if (received && valid && !collector_cmd.shovel_dump)
+    {
+        wait_triangle_release = false;
+    }
+    shovel_set_dump(
+        shovel_locked || (valid && !wait_triangle_release && collector_cmd.shovel_dump));
     rear_gate_set_position(
         valid && collector_cmd.gate_open ? GatePosition::FULL : GatePosition::CLOSED);
 }
@@ -379,12 +474,6 @@ static void manual_control()
 static void reset_follow()
 {
     follow = {};
-
-    target_estimator.reset();
-
-    target_left_velocity = 0.0f;
-    chassis_left_velocity = 0.0f;
-
     velocity_debug = {};
 }
 
@@ -473,12 +562,6 @@ static void enter_coast(uint64_t now)
     // 清空累计距离
     follow.coast_distance = 0.0f;
 
-    // 清除旧的速度估计
-    target_estimator.reset();
-
-    target_left_velocity = 0.0f;
-    chassis_left_velocity = 0.0f;
-
     // 取消开门及原先的运动指令
     safe_stop();
 
@@ -491,25 +574,53 @@ static void enter_coast(uint64_t now)
 // 短时追踪函数
 static void coast_control(uint64_t now, uint64_t dt)
 {
-    // 必须已经进入COAST状态
-    if (follow.state != FollowState::COAST)
+    const float travel = std::fabs(chassis.feedback.vx) * static_cast<float>(dt) * 1e-6f;
+    float left_speed = 0;
+    if (follow.state == FollowState::COAST)
     {
-        stop_follow();
-        return;
+        follow.coast_distance += travel;
+        if (now - follow.coast_start_us >= COAST_TIME_US ||
+            follow.coast_distance >= COAST_MAX_DISTANCE)
+        {
+            safe_stop(); // 保留原追踪方向
+            follow.state = FollowState::WAIT_REVERSE;
+            follow.wait_start_us = now;
+            return;
+        }
+        left_speed = follow.coast_direction * COAST_SPEED;
     }
-
-    // 按照真实底盘反馈累计移动距离
-    follow.coast_distance += std::fabs(chassis.feedback.vx) * static_cast<float>(dt) * 1e-6f;
-
-    // 追踪时间或距离达到上限
-    if (now - follow.coast_start_us >= COAST_TIME_US || follow.coast_distance >= COAST_MAX_DISTANCE)
+    else
     {
-        stop_follow();
-        return;
-    }
+        if (follow.state == FollowState::WAIT_REVERSE)
+        {
+            if (now - follow.wait_start_us < reverse_wait_us)
+            {
+                return; // 进入等待时已停车关门
+            }
+            follow.state = FollowState::REVERSE_SEARCH;
+            follow.reverse_start_us = now;
+            follow.reverse_distance = 0;
+        }
+        else if (follow.state == FollowState::REVERSE_SEARCH)
+        {
+            follow.reverse_distance += travel;
+        }
+        else
+        {
+            stop_follow();
+            return;
+        }
 
-    // 只允许横向运动
-    const float left_speed = follow.coast_direction * COAST_SPEED;
+        const float speed = reverse_speed;
+        const float limit = reverse_max_distance;
+        if (!std::isfinite(speed) || speed <= 0 || !std::isfinite(limit) || limit <= 0 ||
+            now - follow.reverse_start_us >= reverse_time_us || follow.reverse_distance >= limit)
+        {
+            stop_follow();
+            return;
+        }
+        left_speed = -follow.coast_direction * speed;
+    }
 
     // 更新调试信息
     velocity_debug = {};
@@ -519,6 +630,52 @@ static void coast_control(uint64_t now, uint64_t dt)
     chassis.set_chassis_vel(-left_speed, 0.0f, 0.0f);
 }
 
+// 只在首次找框时原地扫视。视觉断流、底盘异常和总超时仍由原流程处理。
+static void scan_for_bag(uint64_t dt)
+{
+    const float previous = velocity_debug.yaw;
+    safe_stop();
+    float yaw;
+    if (frame.received_us <= auto_start_us || !heading::read_yaw(yaw))
+    {
+        return;
+    }
+    if (!bag_origin_valid)
+    {
+        bag_origin = yaw;
+        bag_origin_valid = true;
+    }
+
+    constexpr float pi = 3.14159265f;
+    const float angle = bag_scan_angle_deg;
+    const float speed = bag_scan_speed;
+    if (!std::isfinite(angle) || angle <= 0 || angle > 90 || !std::isfinite(speed) || speed <= 0)
+    {
+        return;
+    }
+    const float limit = angle * pi / 180.0f;
+    const float offset = std::remainder(yaw - bag_origin, 2.0f * pi);
+    // 航向异常或安装方向相反时停止本轮扫视，仍允许视觉接管。
+    if (std::fabs(offset) > limit + 5.0f * pi / 180.0f)
+    {
+        bag_search = false;
+        return;
+    }
+    const float margin = std::min(0.02f, limit * 0.1f);
+    if (bag_direction * offset >= limit - margin)
+    {
+        bag_direction = -bag_direction;
+    }
+    // 接近端点先减速，再反向。只输出角速度，不移动底盘中心。
+    const float max_rate = std::min(speed, vision_config.max_angular_speed);
+    const float remaining = limit - bag_direction * offset;
+    const float target = bag_direction * std::min(max_rate, 3.0f * remaining);
+    constexpr float acceleration = 2.0f; // rad/s²
+    const float step = acceleration * std::min(dt, uint64_t{10000}) * 1e-6f;
+    velocity_debug.yaw = std::clamp(target, previous - step, previous + step);
+    chassis.set_chassis_vel(0.0f, 0.0f, velocity_debug.yaw);
+}
+
 // 自动兑换阶段，每个底盘控制周期调用
 static void auto_exchange(uint64_t now, uint64_t dt)
 {
@@ -526,6 +683,12 @@ static void auto_exchange(uint64_t now, uint64_t dt)
     if (!chassis.feedback.valid || !std::isfinite(chassis.feedback.vx))
     {
         stop_follow();
+        return;
+    }
+
+    if (bag_search && frame.status == 0)
+    {
+        scan_for_bag(dt);
         return;
     }
 
@@ -547,8 +710,9 @@ static void auto_exchange(uint64_t now, uint64_t dt)
             }
         }
 
-        // 已经进入短时追踪
-        if (follow.state == FollowState::COAST)
+        // 只有持续收到有效失锁包才允许等待和反向搜索。
+        if (follow.state == FollowState::COAST || follow.state == FollowState::WAIT_REVERSE ||
+            follow.state == FollowState::REVERSE_SEARCH)
         {
             coast_control(now, dt);
             return;
@@ -560,7 +724,7 @@ static void auto_exchange(uint64_t now, uint64_t dt)
     }
 
     // 3. 收到其他任务的视觉数据
-    if (frame.status != 1)
+    if (frame.status != 1 || frame.received_us < auto_start_us)
     {
         stop_follow();
         return;
@@ -574,12 +738,38 @@ static void auto_exchange(uint64_t now, uint64_t dt)
         follow.state = FollowState::TRACKING;
     }
 
-    // 5. 正常视觉跟随
-    chassis_left_velocity = -chassis.feedback.vx;
+    // 异常帧不能触发前馈、开门、旋转或继续靠近。只短时保留已验证的横移。
+    if (!position_filter.accepted || position_filter.sequence != frame.sequence)
+    {
+        auto_debug = 10;
+        follow.direction_valid = false;
+        const auto check_us = bsp::dwt::timeline_us();
+        const auto& ref = position_filter.reference;
+        if (position_filter.locked && ref.fresh(check_us) &&
+            check_us - ref.received_us <= PositionFilter::hold_us)
+        {
+            exchange_gate = {};
+            rear_gate_set_position(GatePosition::CLOSED);
+            // 去掉纵向和旋转后，不能把原本被轮速限幅的横移重新放大。
+            const float peak =
+                std::fabs(velocity_debug.left) + std::fabs(velocity_debug.forward) +
+                std::fabs(velocity_debug.yaw) * (_chassis_config.a + _chassis_config.b);
+            if (peak > chassis.wheel_linear_limit())
+            {
+                velocity_debug.left *= chassis.wheel_linear_limit() / peak;
+            }
+            velocity_debug.forward = velocity_debug.yaw = 0;
+            chassis.set_chassis_vel(-velocity_debug.left, 0, 0);
+        }
+        else
+        {
+            safe_stop();
+        }
+        return;
+    }
 
-    target_left_velocity = target_estimator.update(frame, velocity_history);
-    target_estimator.predict(frame, velocity_history, bsp::dwt::timeline_us(), chassis.feedback.wz);
-
+    // 一旦确认兑换框，后续丢码只走原有跟随和短追流程。
+    bag_search = false;
     // 6. 保存最后一次有效信息
     record_follow_history();
 
@@ -590,8 +780,7 @@ static void auto_exchange(uint64_t now, uint64_t dt)
     const uint32_t age_us = static_cast<uint32_t>(bsp::dwt::timeline_us() - frame.received_us);
 
     apply_forward_protection(v, frame, age_us);
-    reserve_retreat_speed(v, _chassis_config.wheel_radius * _chassis_config.max_wheel_speed,
-        _chassis_config.a + _chassis_config.b);
+    reserve_retreat_speed(v, chassis.wheel_linear_limit(), _chassis_config.a + _chassis_config.b);
 
     velocity_debug = v;
 
@@ -600,86 +789,173 @@ static void auto_exchange(uint64_t now, uint64_t dt)
     // 开门只用真实观测，不用速度预测值或切换前的旧帧。
     if (frame.received_us >= auto_start_us)
     {
-        rear_gate_set_position(exchange_gate.update(frame, vision_config.distance));
+        const auto position = exchange_gate.update(frame, vision_config.distance);
+        const float ratio = unload_steady_ratio;
+        const float steady = std::isfinite(ratio) ? std::clamp(ratio, 0.0f, 1.0f) : 1.0f;
+        const uint64_t shake_start_us = static_cast<uint64_t>(unload_target_us * steady);
+        // 小球档全程正常开门，只有沙包档在累计全开时间达标后抖动。
+        if (!exchange_short && position == GatePosition::FULL &&
+            exchange_mode == ExchangeMode::FAST && unload_time_us >= shake_start_us)
+        {
+            rear_gate_shake(static_cast<uint32_t>(unload_time_us - shake_start_us));
+        }
+        else
+        {
+            rear_gate_set_position(position);
+        }
     }
 }
 
-// 自动退出阶段
-static void auto_exit(uint64_t now)
+static void auto_exit(uint64_t now, uint64_t dt)
 {
-    constexpr float align_limit = 0.10f;
-    constexpr float retreat_vy = -0.40f;
-    constexpr float center_tolerance = 0.02f;
-
-    // 保留退出运动时限，停车后等待 00 或总禁控超时。
-    if (now - auto_start_us >= EXIT_LIMIT_US || exit_phase == ExitPhase::STOPPED)
-    {
-        exit_phase = ExitPhase::STOPPED;
-        safe_stop();
-        return;
-    }
-
-    if (frame.received_us < auto_start_us)
+    // 切换前的缓存帧不能触发找卡。停车等码和移动搜码共用下方的时效、位置检查。
+    const bool exit_tag = frame.received_us > auto_start_us && frame.status == 3;
+    if (exit_phase == ExitPhase::STOPPED || (exit_phase == ExitPhase::WAIT_TAG && !exit_tag))
     {
         safe_stop();
         return;
     }
 
-    // 搜索中或重新丢码时，取消居中确认并向车尾视角的右侧横移。
-    if (frame.status == 2)
+    // 切换当拍立即横移，不等兑换码对正或视觉回报 2。通信保护由 auto_control 负责。
+    if (exit_phase == ExitPhase::SEARCH_RIGHT && !exit_tag)
     {
-        exit_phase = ExitPhase::SEARCH_RIGHT;
-        confirming = false;
+        // 面向车尾的右侧即车头左侧，底盘 vx 为负。
         const float speed = exit_search_speed;
-        chassis.set_chassis_vel(std::isfinite(speed) && speed > 0.0f ? -speed : 0.0f, 0.0f, 0.0f);
+        velocity_debug = {};
+        velocity_debug.left = std::isfinite(speed) && speed > 0.0f ? speed : 0.0f;
+        chassis.set_chassis_vel(-velocity_debug.left, 0.0f, 0.0f);
         return;
     }
-    if (frame.status != 3)
+    if (!vision_fresh_debug || !frame.fresh(now))
     {
+        auto_debug = 9;
         safe_stop();
         return;
     }
-
-    // 退出码只看中心偏移，不使用兑换距离投影。允许小幅反向修正过冲。
-    if (std::fabs(frame.dy) > center_tolerance)
+    // 失锁包和重建位置基准的首帧共用同一段减速时间。
+    if (frame.status != 3 || !position_filter.accepted ||
+        position_filter.sequence != frame.sequence)
     {
-        exit_phase = ExitPhase::ALIGN;
-        confirming = false;
-        const float vx = std::fmin(align_limit, std::fmax(-align_limit, 3.0f * frame.dy));
-        chassis.set_chassis_vel(vx, 0.0f, 0.0f);
-        return;
-    }
-
-    if (exit_phase != ExitPhase::RETREAT)
-    {
-        exit_phase = ExitPhase::ALIGN;
-        if (!confirmed(true, now))
+        auto_debug = frame.status == 3 ? 10 : 9;
+        if (exit_phase == ExitPhase::SEEK_RFID && chassis.feedback.valid &&
+            (frame.status == 2 || frame.status == 3) && exit_decay.apply(now, velocity_debug))
         {
-            chassis.set_chassis_vel(0.0f, 0.0f, 0.0f);
+            chassis.set_chassis_vel(-velocity_debug.left, velocity_debug.forward,
+                velocity_debug.yaw);
             return;
         }
-        exit_phase = ExitPhase::RETREAT;
+        safe_stop();
+        return;
     }
-    chassis.set_chassis_vel(0.0f, retreat_vy, 0.0f);
+
+    const float center = exit_distance / 100.0f;
+    const float span = error_x / 100.0f;
+    const float center_y = exit_distance_y / 100.0f;
+    const float span_y = error_y / 100.0f;
+    if (!std::isfinite(center) || !std::isfinite(span) || !(center > span && span > 0) ||
+        !std::isfinite(center_y) || !std::isfinite(span_y) || span_y <= 0.0f)
+    {
+        safe_stop();
+        return;
+    }
+    // 容纳厘米转米及浮点加减的舍入误差，确保两端点均包含在范围内。
+    constexpr float rounding_m = 1e-6f;
+    constexpr float deg_to_rad = 3.14159265f / 180.0f;
+    const float yaw_error = std::remainder(frame.dyaw, 360.0f) * deg_to_rad;
+    const bool aligned = std::fabs(frame.dy - center_y) <= span_y + rounding_m &&
+                         std::fabs(yaw_error) <= vision_config.angle_tolerance;
+    // 有效退出码直接进入三轴闭环。横向和角度误差只参与纠偏、到位判定。
+    exit_phase = ExitPhase::SEEK_RFID;
+    const float endpoint = 0.9f * span; // 避免比例控制无限逼近端点
+    if (aligned)
+    {
+        if (!scan_direction && std::fabs(frame.dx - center) <= span * 0.25f)
+        {
+            scan_direction = 1;
+        }
+        else if (scan_direction && scan_direction * (frame.dx - center) >= endpoint)
+        {
+            scan_direction = -scan_direction;
+        }
+    }
+
+    auto cfg = vision_config;
+    cfg.distance = center + scan_direction * span;
+    cfg.forward_deadzone_m = 0;
+    cfg.left_deadzone_m = span_y * 0.5f;
+    cfg.max_forward_speed = scan_direction ? rfid_scan_forward_speed : rfid_max_forward_speed;
+    cfg.max_left_speed = scan_direction ? rfid_scan_left_speed : rfid_max_left_speed;
+    // 对位和往返时都用退出码的 dyaw 连续回正，转向死区独立于到位容差。
+    cfg.yaw_deadzone_rad = rfid_yaw_deadzone_deg * deg_to_rad;
+    if (!std::isfinite(cfg.max_forward_speed) || cfg.max_forward_speed < 0.0f ||
+        !std::isfinite(cfg.max_left_speed) || cfg.max_left_speed < 0.0f ||
+        !std::isfinite(cfg.yaw_deadzone_rad) || cfg.yaw_deadzone_rad < 0.0f)
+    {
+        safe_stop();
+        return;
+    }
+    // 退出按相机原始 dy 居中，关闭后门位置投影不影响转向。
+    auto pose = frame;
+    pose.dy = frame.dy - center_y;
+    cfg.project_yaw = false;
+    const auto target = calculate_vision_velocity(pose, cfg);
+    // 以实际控制周期平滑搜索横移到跟随的过渡。故障停车不经过斜率限制。
+    const float seconds = std::min(dt, uint64_t{10000}) * 1e-6f;
+    const auto ramp = [seconds](float current, float goal, float rate)
+    {
+        const float step = rate * seconds;
+        return current + std::clamp(goal - current, -step, step);
+    };
+    velocity_debug.left = ramp(velocity_debug.left, target.left, 2.5f);
+    velocity_debug.forward = ramp(velocity_debug.forward, std::fmax(-0.10f, target.forward), 1.5f);
+    velocity_debug.yaw = ramp(velocity_debug.yaw, target.yaw, 4.0f);
+    velocity_debug.arrived = aligned && std::fabs(frame.dx - center) <= span + rounding_m;
+    velocity_debug.can_unload = false;
+    exit_decay.record(frame, now, velocity_debug);
+    chassis.set_chassis_vel(-velocity_debug.left, velocity_debug.forward, velocity_debug.yaw);
 }
 
-// 两个自动阶段统一控制
-static void auto_control(uint64_t now)
+static void auto_control(uint64_t now, uint32_t previous_generation, uint8_t previous_status)
 {
     roller.cmd = {};
     roller.motor_mode = motor::mode::relax;
 
-    shovel_set_dump(false);
-    shovel_update();
-
+    // 上一周期的后门指令覆盖这一段时间。丢帧关门后保留累计值，异常调度间隔不计。
     const uint64_t dt = now - last_update_us;
-    last_update_us = now;
-
-    // 退出过程中失锁或故障停车后，必须重新确认居中。
-    if (state == RobotState::EXIT && exit_phase == ExitPhase::RETREAT && !confirming)
+    if (state == RobotState::EXCHANGE)
     {
-        exit_phase = ExitPhase::ALIGN;
+        follow_diag.loop_us = static_cast<uint32_t>(dt);
+        if (dt > follow_diag.peak_loop_us)
+        {
+            follow_diag.peak_loop_us = static_cast<uint32_t>(dt);
+        }
+        follow_diag.history_resets = history_reset_count;
     }
+    if (state == RobotState::EXCHANGE && exchange_mode == ExchangeMode::FAST &&
+        exchange_gate.position == GatePosition::FULL && dt <= 100'000ULL)
+    {
+        unload_time_us += dt;
+        if (unload_time_us >= unload_target_us)
+        {
+            unload_time_us = unload_target_us;
+            // 当拍关门、开始横移，并在本周期末发送退出码请求。
+            reset_control(RobotState::EXIT, now);
+        }
+    }
+    if (exit_phase == ExitPhase::SEARCH_RIGHT)
+    {
+        // 仅累计上一拍的搜码左移指令。停车暂停计时，丢帧不清零。
+        if (velocity_debug.left > 0.0f)
+        {
+            exit_search_elapsed_us += dt;
+        }
+        // 到限只结束横移。继续请求退出码，确认后直接进入视觉找卡，不重新横移搜码。
+        if (exit_search_elapsed_us >= exit_search_limit_us)
+        {
+            exit_phase = ExitPhase::WAIT_TAG;
+        }
+    }
+    last_update_us = now;
 
     if (vision_init != pnxtypes::status::ok)
     {
@@ -687,84 +963,46 @@ static void auto_control(uint64_t now)
         safe_stop();
         return;
     }
-    vision_send(state == RobotState::EXCHANGE ? 0 : 1);
-
-    const uint32_t previous_generation = frame.generation;
-    const uint8_t previous_status = frame.status;
-    vision_fresh_debug = vision_read(frame);
     const uint64_t read_us = bsp::dwt::timeline_us();
-    vision_age_ms = frame.sequence ? (read_us - frame.received_us) * 0.001f : 0.0f;
-    vision_total_age_ms = frame.sequence ? frame.total_age_us(read_us) * 0.001f : 0.0f;
-    // 1. 通信中断
-    if (!frame.communication_alive(read_us))
+    // 共用故障保护。寻找 RFID 时若失联或底盘异常，停车并禁止自动恢复前进。
+    const bool online = chassis.all_online();
+    if (!online || dt > 100'000ULL || !frame.communication_alive(read_us))
     {
-        auto_debug = 3;
-        stop_follow();
-        return;
-    }
-
-    // 2. 图像过期
-    if (!vision_fresh_debug)
-    {
-        auto_debug = 9;
-        stop_follow();
-        return;
-    }
-
-    // 3. 判断是否为一次正常的兑换框丢失
-    const bool exchange_lost = state == RobotState::EXCHANGE && previous_status == 1 &&
-                               frame.status == 0 &&
-                               uint32_t(frame.generation - previous_generation) == 1U &&
-                               follow.state == FollowState::TRACKING;
-
-    // 4. 跟踪连续性变化
-    if (frame.generation != previous_generation &&
-        !(state == RobotState::EXIT && frame.status == 2))
-    {
-        // 只有正常的兑换框丢失允许保留历史信息
-        if (!exchange_lost)
+        auto_debug = !online ? 4 : (dt > 100'000ULL ? 5 : 3);
+        if (state == RobotState::EXIT && exit_phase == ExitPhase::SEEK_RFID)
         {
-            stop_follow();
-
-            auto_debug = 3;
-            return;
+            exit_phase = ExitPhase::STOPPED;
         }
-    }
-    if (!chassis.all_online())
-    {
-        target_estimator.reset();
-        target_left_velocity = 0.0f;
-        auto_debug = 4;
-        safe_stop();
+        stop_follow();
         return;
     }
 
-    if (dt > 100'000ULL)
-    {
-        target_estimator.reset();
-        target_left_velocity = 0.0f;
-        auto_debug = 5;
-        safe_stop();
-        return;
-    }
-
-    if (state == RobotState::EXCHANGE)
-    {
-        auto_debug = frame.status == 1 ? 7 : 6;
-        auto_exchange(now, dt);
-    }
-    else if (state == RobotState::EXIT)
+    const bool discontinuity = frame.generation != previous_generation;
+    if (state == RobotState::EXIT)
     {
         auto_debug = 8;
-        auto_exit(now);
+        auto_exit(now, dt);
+        return;
     }
-    else
+
+    if (state != RobotState::EXCHANGE || !vision_fresh_debug)
     {
-        target_estimator.reset();
-        target_left_velocity = 0.0f;
         auto_debug = 9;
-        safe_stop();
+        stop_follow();
+        return;
     }
+    // 仅兑换框从可见到失锁允许沿用短时追踪历史。
+    const bool exchange_lost = previous_status == 1 && frame.status == 0 &&
+                               uint32_t(frame.generation - previous_generation) == 1U &&
+                               follow.state == FollowState::TRACKING;
+    if (discontinuity && !exchange_lost)
+    {
+        stop_follow();
+        auto_debug = 3;
+        return;
+    }
+    auto_debug = frame.status == 1 ? 7 : 6;
+    auto_exchange(now, dt);
 }
 
 // CAN 故障保持红闪优先，兑换蓝闪，退出黄闪，手动绿灯常亮。
@@ -824,7 +1062,11 @@ void print()
         feedback_age[i] = chassis.motors[i].feedback_age();
         copy[i] = {chassis.motors[i].cmd.velocity, chassis.motors[i].fdb.velocity,
             chassis.motors[i].fdb.torque_current_raw, chassis.motors[i].output()};
+        iout[i] = chassis.motors[i].speed_pid.i_out;
     }
+    chassis_feedback[0] = chassis.feedback.vx;
+    chassis_feedback[1] = chassis.feedback.vy;
+    chassis_feedback[2] = chassis.feedback.wz;
 }
 
 // 底盘线程
@@ -838,7 +1080,59 @@ void chassis_thread_entry(ULONG thread_input)
     while (1)
     {
         chassis.chassis_motor_manager.update_feedback(roller);
-        if (update_state())
+        const bool control_enabled = update_state();
+        const auto previous_generation = frame.generation;
+        const auto previous_status = frame.status;
+        // 所有模式每周期只读一次，手动期间也保持估计器更新。
+        chassis_left_velocity = chassis.feedback.valid ? -chassis.feedback.vx : 0.0f;
+        vision_fresh_debug = vision_init == pnxtypes::status::ok && vision_read(frame);
+        const uint64_t now = bsp::dwt::timeline_us();
+        vision_age_ms = frame.sequence ? (now - frame.received_us) * 0.001f : 0.0f;
+        vision_total_age_ms = frame.sequence ? frame.total_age_us(now) * 0.001f : 0.0f;
+
+        // 切换目标时不跨代差分。没有有效位姿时禁止沿用旧速度。
+        const bool usable = vision_fresh_debug && chassis.feedback.valid &&
+                            (frame.status == 1 || frame.status == 3);
+        if (!usable || previous_generation != frame.generation)
+        {
+            position_filter = {};
+            target_estimator.reset();
+            target_left_velocity = 0;
+        }
+        if (usable)
+        {
+            const auto previous = position_filter.reference;
+            const bool was_locked = position_filter.locked;
+            const bool new_frame = position_filter.sequence != frame.sequence;
+            if (!position_filter.update(frame, velocity_history))
+            {
+                if (new_frame && state == RobotState::EXCHANGE && previous.sequence)
+                {
+                    follow_diag.rejected_frames = follow_diag.rejected_frames + 1;
+                    if (position_filter.history_missing)
+                    {
+                        follow_diag.missing_history = follow_diag.missing_history + 1;
+                    }
+                }
+                if (!position_filter.locked || !previous.fresh(now) ||
+                    now - previous.received_us > PositionFilter::hold_us)
+                {
+                    target_estimator.reset();
+                    target_left_velocity = 0;
+                }
+            }
+            else
+            {
+                if (!was_locked)
+                {
+                    target_estimator.update(previous, velocity_history);
+                }
+                target_left_velocity = target_estimator.update(frame, velocity_history);
+                target_estimator.predict(frame, velocity_history, now, chassis.feedback.wz);
+            }
+        }
+        chassis.select_wheel_limit(state != RobotState::MANUAL);
+        if (control_enabled)
         {
             if (state == RobotState::MANUAL)
             {
@@ -846,13 +1140,24 @@ void chassis_thread_entry(ULONG thread_input)
             }
             else
             {
-                auto_control(bsp::dwt::timeline_us());
+                auto_control(bsp::dwt::timeline_us(), previous_generation, previous_status);
             }
         }
-        chassis.update(bsp::dwt::timeline_us());
+        // 每拍只走一步，模式切换和等待摇杆回中期间也保持铲子目标。
+        shovel_update();
+
+        // 先完成本拍状态切换，避免卸矿达标时又发一次兑换请求。找卡期间继续请求退出码。
+        if (vision_init == pnxtypes::status::ok)
+        {
+            vision_send(state == RobotState::EXIT ? 1 : 0);
+        }
+        chassis.update(bsp::dwt::timeline_us(), state != RobotState::MANUAL,
+            vision_config.max_angular_speed,
+            state != RobotState::EXIT && !bag_search); // 扫视只读航向，跟随后恢复纠偏
         if (chassis.feedback.valid)
         {
-            velocity_history.push(bsp::dwt::timeline_us(), -chassis.feedback.vx);
+            velocity_history.push(bsp::dwt::timeline_us(), -chassis.feedback.vx,
+                chassis.feedback.vy);
         }
         else
         {

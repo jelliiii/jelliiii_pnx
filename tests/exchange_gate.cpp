@@ -18,21 +18,21 @@ int main()
     assert(step(0, 0) == P::CLOSED);
     assert(step(0) == P::CLOSED);
     assert(step(0) == P::CLOSED);
-    assert(step(0.04f) == P::CLOSED);
-    assert(step(-0.06f) == P::HALF);
+    assert(step(0.055f) == P::CLOSED);
+    assert(step(-0.07f) == P::HALF);
     assert(step(0) == P::HALF);
     assert(step(0) == P::HALF);
     assert(step(0) == P::HALF);
     assert(step(0) == P::FULL);
     assert(step(-0.04f) == P::FULL);
-    assert(step(0.06f) == P::HALF);
+    assert(step(0.055f) == P::HALF);
     assert(step(0, 180000U) == P::CLOSED);
     gate = {};
-    assert(step(0.06f) == P::CLOSED);
-    frame.dx = 0.281f;
+    assert(step(0.07f) == P::CLOSED);
+    frame.dx = 0.286f;
     for (int i = 0; i < 5; ++i)
     {
-        assert(step(0.06f) == P::CLOSED);
+        assert(step(0.07f) == P::CLOSED);
         assert(step(0) == P::CLOSED);
     }
     frame.dx = 0.28f;
@@ -40,13 +40,13 @@ int main()
     assert(step(0) == P::CLOSED);
     assert(step(0) == P::CLOSED);
     assert(step(0) == P::FULL);
-    frame.dx = 0.281f;
+    frame.dx = 0.286f;
     assert(step(0) == P::CLOSED);
     frame.dx = 0.26f;
-    assert(step(0.06f) == P::CLOSED);
-    assert(step(0.06f) == P::CLOSED);
-    assert(step(0.06f) == P::CLOSED);
-    assert(step(0.06f) == P::HALF);
+    assert(step(0.07f) == P::CLOSED);
+    assert(step(0.07f) == P::CLOSED);
+    assert(step(0.07f) == P::CLOSED);
+    assert(step(0.07f) == P::HALF);
     frame.dx = 0;
-    assert(step(0.06f) == P::CLOSED);
+    assert(step(0.07f) == P::CLOSED);
 }

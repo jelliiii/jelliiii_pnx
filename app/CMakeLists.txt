@@ -6,6 +6,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     remoter_ps2.cpp
     driver_ps2.cpp
     chassis.cpp
+    heading.cpp
     collector.cpp
     vision.cpp
     vision_tracking.cpp

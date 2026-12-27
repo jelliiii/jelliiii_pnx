@@ -8,9 +8,9 @@
 #include "bsp_dwt.hpp"
 
 PS2_Data_TypeDef ps2;
-constexpr float MAX_VX = 3.0f; // 前进最大 2 m/s
-constexpr float MAX_VY = 3.0f; // 平移最大 2 m/s
-constexpr float MAX_WZ = 7.0f; // 旋转最大 5 rad/s
+constexpr float MAX_VX = 1.0f; // 前进最大 2 m/s
+constexpr float MAX_VY = 1.0f; // 平移最大 2 m/s
+constexpr float MAX_WZ = 3.0f; // 旋转最大 5 rad/s
 
 static ChassisCommand new_cmd{0.0f, 0.0f, 0.0f, false, false};
 static CollectorCommand cmd{};
@@ -48,6 +48,8 @@ void ps2_task_loop()
         new_cmd.wz = -normalize_stick(ps2.RX) * MAX_WZ;
         new_cmd.forward = ps2.btn1.up;
         new_cmd.backward = ps2.btn1.down;
+        new_cmd.left = ps2.btn1.left;
+        new_cmd.right = ps2.btn1.right;
         cmd.valid = true;
         cmd.collect = ps2.btn2.square;
         cmd.shovel_dump = ps2.btn2.triangle;
@@ -68,6 +70,8 @@ void ps2_task_loop()
     new_cmd.valid = cmd.valid;
 
     new_cmd.r1 = cmd.valid && ps2.btn2.R1;
+    new_cmd.l1 = cmd.valid && ps2.btn2.L1;
+    new_cmd.l2 = cmd.valid && ps2.btn2.L2;
 
     new_cmd.time_us = static_cast<uint32_t>(bsp::dwt::timeline_us());
 

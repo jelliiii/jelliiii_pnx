@@ -21,19 +21,75 @@ static float clamp_value(float value, float limit)
     return value > limit ? limit : (value < -limit ? -limit : value);
 }
 
+// 接收兑换框或退出码的有效位姿帧。首次/失锁后用两帧确认，孤立异常不移动基准。
+bool PositionFilter::update(const VisionFrame& f, const VelocityHistory& history)
+{
+    if (sequence && sequence == f.sequence)
+    {
+        return accepted;
+    }
+    sequence = f.sequence;
+    accepted = false;
+    history_missing = false;
+    if (!f.sequence || (f.status != 1 && f.status != 3) || !(f.dx > 0) || !std::isfinite(f.dx) ||
+        !std::isfinite(f.dy) || !std::isfinite(f.dyaw))
+    {
+        ++rejects;
+        return false;
+    }
+    const uint32_t dt_us = f.image_time_us - reference.image_time_us;
+    const auto delay = capture_delay_us(f);
+    float left = 0, forward = 0;
+    if (!reference.sequence || reference.generation != f.generation || dt_us > 100000U ||
+        f.received_us < delay + dt_us)
+    {
+        locked = false;
+        reference = f;
+        return false;
+    }
+    if (dt_us < 5000U)
+    {
+        return false;
+    }
+    const auto end = f.received_us - delay;
+    if (!history.displacement(end - dt_us, end, left) ||
+        !history.forward_displacement(end - dt_us, end, forward))
+    {
+        history_missing = true;
+        locked = false;
+        reference = f;
+        return false;
+    }
+    // 车尾相机：底盘向前走，dx 增大；底盘向左走，dy 增大。
+    const float dx = f.dx - reference.dx - forward;
+    const float dy = f.dy - reference.dy - left;
+    residual_m = std::hypot(dx, dy);
+    const float dt = dt_us * 1e-6f;
+    limit_m = MAX_TARGET_SPEED * dt + noise_m;
+    if (residual_m > limit_m || std::fabs(dy / dt) > MAX_RAW_SPEED)
+    {
+        ++rejects;
+        if (!locked)
+        {
+            reference = f;
+        }
+        return false;
+    }
+    reference = f;
+    locked = accepted = true;
+    return true;
+}
+
 // 预测兑换框速度
 float TargetVelocityEstimator::update(const VisionFrame& frame, const VelocityHistory& history)
 {
     const float dy = frame.dy;
     const uint32_t frame_id = frame.sequence;
     const uint32_t image_time_us = frame.image_time_us;
-    constexpr float MAX_TARGET_SPEED = 0.5f;
 
-    // 原始速度异常判断阈值，调试初值
-    constexpr float MAX_RAW_SPEED = 1.2f;
 
     // 1. 检查输入
-    if (!std::isfinite(dy) || frame.status != 1 || !frame.sequence)
+    if (!std::isfinite(dy) || (frame.status != 1 && frame.status != 3) || !frame.sequence)
     {
         reset();
         return 0.0f;
@@ -200,6 +256,13 @@ static float deadzone(float error, float threshold)
     return 0.0f;
 }
 
+// 两个视觉任务共用转向算法，各自配置死区。输入为归一化后的弧度。
+static float vision_yaw(float error, const VisionControlConfig& config)
+{
+    const float correction = config.kp_angle * deadzone(error, config.yaw_deadzone_rad);
+    return clamp_value(correction, config.max_angular_speed);
+}
+
 AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& config,
     float feedforward_left, float correction_left)
 {
@@ -219,7 +282,7 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     // 与后门距离判断一致，保持相机纵向距离，不随 yaw 缩短。
     const float error_x = frame.dx - config.distance;
 
-    const float error_y = frame.dy - config.distance * std::sin(angle);
+    const float error_y = frame.dy - (config.project_yaw ? config.distance * std::sin(angle) : 0.0f);
 
     const float error_angle = std::atan2(std::sin(angle), std::cos(angle));
 
@@ -254,7 +317,7 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     const float dynamic_kp_left = config.kp_left + ratio * (MAX_KP_LEFT - config.kp_left);
 
     // 位置环修正速度
-    const float position_left = -dynamic_kp_left * deadzone(control_error_y, 0.015f);
+    const float position_left = -dynamic_kp_left * deadzone(control_error_y, config.left_deadzone_m);
     float ff_left = feedforward_left;
     // 位置偏差明显，并且位置修正与前馈方向冲突
     if (position_left * ff_left < 0.0f)
@@ -266,14 +329,12 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
         ff_left *= 1.0f - 0.8f * ratio;
     }
     output.left = position_left + ff_left;
-    output.yaw = config.kp_angle * deadzone(error_angle, 0.015f);
+    output.yaw = vision_yaw(error_angle, config);
 
     // 前馈和位置修正叠加后，各轴独立限幅。
     output.forward = clamp_value(output.forward, config.max_forward_speed);
     output.left = clamp_value(output.left, config.max_left_speed);
 
-    // 旋转速度限幅
-    output.yaw = clamp_value(output.yaw, config.max_angular_speed);
 
     // 满足开门条件
     output.arrived = position_error <= config.position_tolerance &&
@@ -318,13 +379,15 @@ void TargetVelocityEstimator::predict(const VisionFrame& frame, const VelocityHi
     predicted_dy = frame.dy;
     target_shift = chassis_shift = correction_left = 0;
     // 只校准收包前的延迟，保留板上实际等待时间及原始帧龄保护。
-    if (now < frame.received_us || frame.total_age_us(now) > 100000U)
+    if (!frame.fresh(now))
     {
         return;
     }
     const auto age = capture_delay_us(frame) + (now - frame.received_us);
-    if (!valid || suppress_prediction || frame.status != 1 || frame.sequence != last_frame_id ||
-        !std::isfinite(yaw_rate) || std::fabs(yaw_rate) > 0.3f || age > 100000U || age > now ||
+    constexpr uint32_t fade_start_us = 80000U;
+    constexpr uint32_t fade_end_us = 120000U;
+    if (!valid || suppress_prediction || (frame.status != 1 && frame.status != 3) || frame.sequence != last_frame_id ||
+        !std::isfinite(yaw_rate) || std::fabs(yaw_rate) >= 0.3f || age >= fade_end_us || age > now ||
         !history.displacement(now - age, now, chassis_shift))
     {
         return;
@@ -338,7 +401,11 @@ void TargetVelocityEstimator::predict(const VisionFrame& frame, const VelocityHi
     {
         return;
     }
-    correction_left = clamp_value(gain * relative_shift, limit);
+    // 对限幅后的补偿衰减，避免满幅时在截止点骤降。转速接近阈值时同样淡出。
+    const float age_weight = age <= fade_start_us ? 1.0f :
+        float(fade_end_us - age) / float(fade_end_us - fade_start_us);
+    const float yaw_weight = std::fmin(1.0f, (0.3f - std::fabs(yaw_rate)) / 0.1f);
+    correction_left = clamp_value(gain * relative_shift, limit) * age_weight * yaw_weight;
     predicted_dy = frame.dy - correction_left;
     prediction_used = true;
 }
