@@ -118,32 +118,58 @@ bool PositionFilter::update(const VisionFrame& f, const VelocityHistory& history
     return true;
 }
 
-// 只打断匀速确认。孤立坏帧不抹掉已走过的方向，通信超时或短追时整轮重置。
-void BallTracking::interrupt()
+// 丢码打断连续确认。停车或进入短追后丢弃旧速度，保留限时的方向记录。
+void BallTracking::interrupt(bool discard_speed)
 {
+    if (discard_speed)
+    {
+        speed = 0.0f;
+    }
     candidate = 0;
     steady = false;
     travel_m = 0.0f;
+    checking_still = stationary = false;
 }
 
-// 只用单程时间提前关门，计时到点不能自行判定换向或重新开门。
+// 重识别不能推迟本程关门时间，只有再次确认换向才开始下一程。
+bool BallTracking::return_window(uint64_t now, uint32_t travel_us, uint32_t lead_us) const
+{
+    return turned && now >= turn_us && travel_us > lead_us && now - turn_us < travel_us - lead_us;
+}
+
 bool BallTracking::can_feed(uint64_t now, uint32_t travel_us, uint32_t lead_us) const
 {
-    return turned && steady && now >= turn_us && travel_us > lead_us &&
-           now - turn_us < travel_us - lead_us;
+    if (stationary)
+    {
+        return direction == 0;
+    }
+    return steady && return_window(now, travel_us, lead_us);
+}
+
+// 已确认过的返程同向恢复时，可同步重新确认居中。匀速确认完成前仍禁止开门。
+bool BallTracking::rechecking_return(uint64_t now, uint32_t travel_us, uint32_t lead_us) const
+{
+    return !steady && !stationary && candidate == direction &&
+           std::fabs(direction * speed - speed_mps) <= speed_tolerance &&
+           return_window(now, travel_us, lead_us);
 }
 
 // raw 已扣除曝光期间的底盘位移。仅在新的、互证通过的图像上调用。
 float BallTracking::update(const VisionFrame& frame, float raw, float dt)
 {
-    // 连续丢码包仍表示通信在线，长时间没有可信位置时不能用旧方向推断端点。
+    // 跨丢码不沿用速度。方向只按最后一次确认匀速的曝光时间保留，坏帧不能续期。
     if (frame.received_us - last_received_us >= VisionFrame::max_frame_age_us)
     {
-        interrupt();
-        speed = 0.0f;
-        last_steady_us = 0;
+        interrupt(true);
     }
     last_received_us = frame.received_us;
+    const uint64_t capture = frame.received_us - capture_delay_us(frame);
+    if (direction && frame.received_us - last_steady_us >= direction_hold_us)
+    {
+        direction = 0;
+        turned = false;
+        turn_us = last_steady_us = 0;
+    }
     const uint32_t now = frame.image_time_us;
     speed += dt / (NORMAL_TAU + dt) * (raw - speed);
     // 反向位移超过测距误差时立即跟车，开门仍等返程确认。
@@ -159,6 +185,38 @@ float BallTracking::update(const VisionFrame& frame, float raw, float dt)
     {
         interrupt();
     }
+
+    // 同速跟车时 dy 也几乎不变。用轮速补偿后的净位移排除跟车和端点短暂停顿。
+    if (std::fabs(speed) > still_speed_mps)
+    {
+        checking_still = stationary = false;
+    }
+    else if (!checking_still)
+    {
+        checking_still = true;
+        still_since_us = now;
+        still_offset_m = 0.0f;
+    }
+    else
+    {
+        still_offset_m += raw * dt;
+        if (std::fabs(still_offset_m) > PositionFilter::noise_m)
+        {
+            checking_still = stationary = false;
+        }
+        else if (uint32_t(now - still_since_us) >= still_confirm_us)
+        {
+            stationary = true;
+            still_since_us = now;
+            still_offset_m = 0.0f;
+            candidate = 0;
+        }
+    }
+    if (stationary)
+    {
+        return 0.0f;
+    }
+
     if (!steady && candidate != sign)
     {
         candidate = sign;
@@ -192,7 +250,7 @@ float BallTracking::update(const VisionFrame& frame, float raw, float dt)
 
     if (steady)
     {
-        last_steady_us = frame.received_us - capture_delay_us(frame);
+        last_steady_us = capture;
     }
     // 等待开门不妨碍转向跟随。稳定后用比赛给定速度，消除帧差噪声。
     return steady ? direction * speed_mps : clamp_value(speed, speed_mps);
@@ -337,8 +395,8 @@ float TargetVelocityEstimator::update(const VisionFrame& frame, const VelocityHi
     {
         // 小球不走随机框的快慢滤波切换、单帧急停和换向等待。
         filtered_velocity = ball->update(frame, raw_velocity, dt);
-        gate_speed = ball->speed;
-        turn_risk = !ball->steady;
+        gate_speed = ball->stationary ? 0.0f : ball->speed;
+        turn_risk = !ball->steady && !ball->stationary;
         suppress_prediction = turn_risk;
         reversal_pending = false;
         valid = true;

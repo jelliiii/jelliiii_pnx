@@ -14,9 +14,9 @@ void rear_gate_shake(uint32_t elapsed_us); // 后半程累计全开时间
 struct ExchangeGate
 {
     static constexpr float distance_tolerance_m = 0.015f; // 允许比目标距离远 1.5 cm（纵向距离）
-    static constexpr float center_m = 0.05f;              // 连续居中才全开（偏离 5cm 以内）
-    static constexpr float half_m = 0.06f;                // 从关闭进入半开的偏差阈值
-    static constexpr uint32_t confirm_us = 100'000U;      // 持续达到 250ms 就算有效
+    static constexpr float center_m = 0.06f;              // 连续居中才全开（偏离 6cm 以内）
+    static constexpr float half_m = 0.08f;                // 从关闭进入半开的偏差阈值
+    static constexpr uint32_t confirm_us = 100'000U;      // 持续达到 100ms 就算有效
     static constexpr float max_speed_error = 0.25f;       // 车框横向速度差，m/s
     static_assert(half_m >= center_m);
 
@@ -38,7 +38,8 @@ struct ExchangeGate
     }
 
     // 只在有效跟踪时调用。相机时间戳按无符号差值处理回绕。
-    GatePosition update(const VisionFrame& frame, float distance, bool motion_ok)
+    GatePosition update(const VisionFrame& frame, float distance, bool motion_ok,
+        bool confirming_speed = false)
     {
         // 先于重复帧检查，帧间车速变化也能立即关门。只重置开门确认，保留卸料累计。
         if (!motion_ok || !(frame.dx > 0.0f && frame.dx <= distance + distance_tolerance_m))
@@ -47,6 +48,11 @@ struct ExchangeGate
             return position;
         }
 
+        // 同向恢复时允许同时验证速度和位置，但不得保留已经发出的全开指令。
+        if (confirming_speed)
+        {
+            position = GatePosition::CLOSED;
+        }
         const uint32_t now = frame.image_time_us;
         if (!tracking || uint32_t(now - last_us) >= VisionFrame::max_frame_age_us)
         {
@@ -67,7 +73,7 @@ struct ExchangeGate
                 centered = true;
                 center_start = now;
             }
-            if (uint32_t(now - center_start) >= confirm_us)
+            if (!confirming_speed && uint32_t(now - center_start) >= confirm_us)
             {
                 position = GatePosition::FULL;
             }
@@ -76,8 +82,8 @@ struct ExchangeGate
         {
             centered = false;
             // 超出全开范围立即结束全开，原有半开触发条件保留。
-            if (position == GatePosition::FULL ||
-                (offset > half_m && uint32_t(now - tracking_start) >= confirm_us))
+            if (!confirming_speed && (position == GatePosition::FULL ||
+                    (offset > half_m && uint32_t(now - tracking_start) >= confirm_us)))
             {
                 position = GatePosition::HALF;
             }

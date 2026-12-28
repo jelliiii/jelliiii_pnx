@@ -134,29 +134,39 @@ struct PositionFilter
     bool update(const VisionFrame& frame, const VelocityHistory& history, bool uniform = false);
 };
 
-// 小球档只用本轮已验收的图像判断端点。方向按车头左侧为正。
+// 小球档只用本轮已验收的图像判断静止和端点。方向按车头左侧为正。
 struct BallTracking
 {
     static constexpr float speed_mps = 0.50f;
     static constexpr float speed_tolerance = 0.20f; // 净位移折算平均速度允许偏差，m/s
     static constexpr float hold_tolerance = 0.25f;  // 已确认后给平滑速度留出滞回
     static constexpr uint32_t confirm_us = 100'000U;
+    // 仅保留上一程方向用于判断换向。短暂停顿期间不按静止框投料。
+    static constexpr uint32_t direction_hold_us = 1'200'000U;
+    static constexpr uint32_t still_confirm_us = 500'000U; // 长于实测约 310 ms 的换向过程
+    static constexpr float still_speed_mps = 0.14f;        // 平滑框速上限，另查净位移
 
     uint64_t turn_us{}; // 上次换向前最后一张匀速图像的本地曝光时间
     float speed{};      // 轮速补偿后的平滑框速
     int8_t direction{}; // 最近确认的匀速方向
     bool turned{};      // 本轮已观察到反向匀速段
     bool steady{};      // 当前仍在匀速段
+    bool stationary{};  // 已连续确认静止，仍须排除刚停下的运动框
 
     float update(const VisionFrame& frame, float raw, float dt);
-    void interrupt();
+    void interrupt(bool discard_speed = false);
     bool can_feed(uint64_t now, uint32_t travel_us, uint32_t lead_us) const;
+    bool rechecking_return(uint64_t now, uint32_t travel_us, uint32_t lead_us) const;
 
 private:
+    bool return_window(uint64_t now, uint32_t travel_us, uint32_t lead_us) const;
     int8_t candidate{};
     uint32_t since_us{};
     float travel_m{};
     uint64_t last_steady_us{}, last_received_us{};
+    uint32_t still_since_us{};
+    float still_offset_m{};
+    bool checking_still{};
 };
 
 class TargetVelocityEstimator

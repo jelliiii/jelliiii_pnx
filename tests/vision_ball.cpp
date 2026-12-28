@@ -40,14 +40,14 @@ static void check_pass(int sign)
     }
     assert(!ball.turned && ball.steady);
 
-    // 反向后速度有波动，按净位移确认。确认以前的居中时间不能计入 250 ms。
+    // 反向后速度有波动，按净位移确认。确认以前的居中时间不计入开门等待。
     for (int i = 0; i < 20 && !ball.turned; ++i)
     {
         assert(step(-cruise + (i % 2 ? 0.24f : -0.24f)) == GatePosition::CLOSED);
     }
     assert(ball.turned && ball.steady && ball.direction == -sign);
     assert(gate.center_start == frame.image_time_us);
-    for (int i = 0; i < 12; ++i)
+    for (uint32_t t = 20'000U; t < ExchangeGate::confirm_us; t += 20'000U)
     {
         assert(step(-cruise) == GatePosition::CLOSED);
     }
@@ -85,15 +85,68 @@ static void check_pass(int sign)
         step(cruise);
     }
     assert(ball.turn_us > endpoint && gate.position == GatePosition::FULL);
-    // 长时间只收到丢码包，重新跟踪不能拿旧速度确认换向。
-    frame.received_us += VisionFrame::max_frame_age_us;
-    frame.image_time_us += VisionFrame::max_frame_age_us;
+    // 丢码期间串口在线，但方向记忆过期后，不能跨间断推断新端点。
+    frame.received_us += BallTracking::direction_hold_us;
+    frame.image_time_us += BallTracking::direction_hold_us;
     assert(step(-cruise) == GatePosition::CLOSED);
     for (int i = 0; i < 25; ++i)
     {
         assert(step(-cruise) == GatePosition::CLOSED);
     }
     assert(!ball.turned && ball.direction == -sign);
+}
+
+static void check_turn_recovery(int sign, bool pause)
+{
+    BallTracking ball{};
+    VisionFrame frame{};
+    frame.received_us = 500'000;
+    const auto step = [&](float raw)
+    {
+        frame.received_us += 20'000U;
+        frame.image_time_us += 20'000U;
+        ball.update(frame, raw, 0.02f);
+        return ball.can_feed(frame.received_us, travel_us, lead_us);
+    };
+    const float speed = sign * BallTracking::speed_mps;
+    for (int i = 0; i < 30; ++i)
+    {
+        assert(!step(speed));
+    }
+    assert(ball.steady && ball.direction == sign);
+    if (pause)
+    {
+        // 人工操作在端点多停 800 ms，不能在端点投料，也不能忘了上一程。
+        for (int i = 0; i < 40; ++i)
+        {
+            assert(!step(0.0f));
+        }
+        assert(ball.stationary && ball.direction == sign);
+    }
+    else
+    {
+        // 仍连续收丢码包，但已超出旧图和旧速度的有效期。
+        ball.interrupt(true);
+        assert(!ball.steady && ball.speed == 0.0f);
+        frame.received_us += 200'000U;
+        frame.image_time_us += 200'000U;
+    }
+    assert(!step(-speed));
+    for (int i = 0; i < 16; ++i)
+    {
+        step(-speed);
+    }
+    assert(ball.turned && ball.steady && ball.direction == -sign);
+    const uint64_t turn = ball.turn_us;
+    ball.interrupt();
+    assert(!step(-speed));
+    assert(ball.rechecking_return(frame.received_us, travel_us, lead_us));
+    assert(!ball.rechecking_return(turn + travel_us - lead_us, travel_us, lead_us));
+    for (int i = 0; i < 10; ++i)
+    {
+        step(-speed);
+    }
+    assert(ball.turn_us == turn && ball.can_feed(frame.received_us, travel_us, lead_us));
 }
 
 static void check_estimator()
@@ -108,7 +161,7 @@ static void check_estimator()
     VisionControlConfig cfg{};
     cfg.uniform = true;
     // 车和框同向，编码器高估 8%，图像在中心两侧抖动 ±4 mm。
-    for (int ms = 1; ms <= 450; ++ms)
+    for (int ms = 1; ms <= 850; ++ms)
     {
         history.push(ms * 1000, 0.54f);
         if (ms < 20 || ms % 10)
@@ -126,7 +179,7 @@ static void check_estimator()
         assert(!estimator.reversal_pending && !ball.turned);
         if (ms >= 200)
         {
-            assert(ball.steady && ff == 0.5f);
+            assert(ball.steady && !ball.stationary && ff == 0.5f);
             assert(calculate_vision_velocity(frame, cfg, ff, 0.025f).left == ff);
         }
     }
@@ -134,16 +187,66 @@ static void check_estimator()
     ++frame.sequence;
     frame.image_time_us += 10'000U;
     frame.received_us += 10'000U;
-    history.push(455000, 0.54f);
-    history.push(460000, 0.54f);
+    history.push(855000, 0.54f);
+    history.push(860000, 0.54f);
     assert(!filter.update(frame, history, true));
     estimator.update(filter, history, &ball);
     assert(!estimator.valid && !ball.steady && !ball.turned);
+}
+
+static void check_stationary()
+{
+    BallTracking ball{};
+    TargetVelocityEstimator estimator{};
+    PositionFilter filter{};
+    VelocityHistory history{};
+    VisionFrame frame{};
+    frame.status = 1;
+    frame.dx = 0.224f;
+    frame.image_time_us = UINT32_MAX - 200'000U;
+    // 静止框有 ±4 mm 抖动，图像时间回绕。首张可用速度来自 40 ms 的第二帧。
+    for (uint32_t ms = 1; ms <= 800; ++ms)
+    {
+        history.push(ms * 1000U, 0.0f);
+        if (ms % 20)
+        {
+            continue;
+        }
+        frame.received_us = ms * 1000U;
+        frame.image_time_us += 20'000U;
+        ++frame.sequence;
+        frame.dy = frame.sequence % 2 ? 0.004f : -0.004f;
+        filter.update(frame, history, true);
+        const float ff = estimator.update(filter, history, &ball);
+        const bool confirmed = frame.received_us >= 40'000U + BallTracking::still_confirm_us;
+        assert(ball.stationary == confirmed && !ball.steady && !ball.turned);
+        assert(ball.can_feed(frame.received_us, travel_us, lead_us) == confirmed);
+        if (confirmed)
+        {
+            assert(estimator.valid && !estimator.turn_risk && ff == 0.0f);
+        }
+    }
+    // 拒帧立即撤销许可。缓慢滑移虽未超过瞬时速度阈值，也不能被认作静止。
+    ball.interrupt();
+    assert(!ball.can_feed(frame.received_us, travel_us, lead_us));
+    for (int i = 0; i < 60; ++i)
+    {
+        frame.received_us += 20'000U;
+        frame.image_time_us += 20'000U;
+        ++frame.sequence;
+        ball.update(frame, 0.05f, 0.02f);
+        assert(!ball.stationary);
+    }
 }
 
 int main()
 {
     check_pass(1);
     check_pass(-1);
+    check_turn_recovery(1, true);
+    check_turn_recovery(-1, true);
+    check_turn_recovery(1, false);
+    check_turn_recovery(-1, false);
     check_estimator();
+    check_stationary();
 }
