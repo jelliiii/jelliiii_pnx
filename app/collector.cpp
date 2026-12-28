@@ -22,7 +22,7 @@ constexpr uint32_t min_pulse_us = 900;
 constexpr uint32_t max_pulse_us = 2700;
 constexpr uint32_t initial_pulse_us = 1500;
 
-constexpr uint32_t gate_closed_us = 1200;
+constexpr uint32_t gate_closed_us = 1400;
 constexpr uint32_t gate_open_us = 2000;
 constexpr uint32_t gate_half_us = gate_open_us * 0.8f + gate_closed_us * 0.2f;
 
@@ -32,7 +32,7 @@ static volatile uint32_t gate_shake_high_us = 2000U;
 static volatile uint32_t gate_shake_interval_us = 50'000U; // 每档保持时间，0 关闭抖动
 
 constexpr uint32_t shovel_down_us = 1630;
-constexpr uint32_t shovel_dump_us = 780;
+constexpr uint32_t shovel_dump_us = 960;
 
 // 无位置传感器，落下脉宽连续输出一段时间后才放行滚筒。
 constexpr uint32_t shovel_settle_us = 150'000U;
@@ -43,7 +43,7 @@ uint64_t servo_started_us = 0;
 uint32_t current_shovel_pulse_us = shovel_down_us;
 uint32_t target_shovel_pulse_us = shovel_down_us;
 // 铲子调用移动的步长 (单位：微秒)，可更改
-constexpr uint32_t STEP_US = 1;
+constexpr uint32_t STEP_US = 4;
 
 } // namespace
 
@@ -159,5 +159,6 @@ bool shovel_down_ready()
 {
     const auto now = bsp::dwt::timeline_us();
     return servo_ready && target_shovel_pulse_us == shovel_down_us && shovel_down_since &&
-           now - servo_started_us >= shovel_startup_us && now - shovel_down_since >= shovel_settle_us;
+           now - servo_started_us >= shovel_startup_us &&
+           now - shovel_down_since >= shovel_settle_us;
 }

@@ -15,14 +15,18 @@ constexpr float START_TAU = 0.020f;
 constexpr float STOP_TAU = 0.010f;
 constexpr float REVERSE_TAU = 0.010f;
 constexpr uint8_t FAST_FILTER_FRAMES = 5;
+// 与原匀速轨迹相比的位移差。超过两帧噪声余量才允许单帧快速反向。
+constexpr float REVERSE_EVIDENCE_M = 0.015f;
+constexpr float REVERSE_TRAVEL_M = 0.008f; // 单帧内框本身沿新方向至少走 8 mm
+constexpr float REVERSE_MAX_SPEED = MAX_TARGET_SPEED + 0.30f;
 
 static float clamp_value(float value, float limit)
 {
     return value > limit ? limit : (value < -limit ? -limit : value);
 }
 
-// 接收兑换框或退出码的有效位姿帧。首次/失锁后用两帧确认，孤立异常不移动基准。
-bool PositionFilter::update(const VisionFrame& f, const VelocityHistory& history)
+// 首次锁定和重建都要用两张不同的图。候选帧不能单独控制底盘或开门。
+bool PositionFilter::update(const VisionFrame& f, const VelocityHistory& history, bool uniform)
 {
     if (sequence && sequence == f.sequence)
     {
@@ -32,61 +36,199 @@ bool PositionFilter::update(const VisionFrame& f, const VelocityHistory& history
     accepted = false;
     history_missing = false;
     if (!f.sequence || (f.status != 1 && f.status != 3) || !(f.dx > 0) || !std::isfinite(f.dx) ||
-        !std::isfinite(f.dy) || !std::isfinite(f.dyaw))
+        !std::isfinite(f.dy) || !std::isfinite(f.dyaw) || !f.fresh(f.received_us))
     {
+        candidate = {};
         ++rejects;
         return false;
     }
-    const uint32_t dt_us = f.image_time_us - reference.image_time_us;
+
     const auto delay = capture_delay_us(f);
-    float left = 0, forward = 0;
-    if (!reference.sequence || reference.generation != f.generation || dt_us > 100000U ||
-        f.received_us < delay + dt_us)
+    const auto comparable = [&](const VisionFrame& base)
     {
-        locked = false;
-        reference = f;
-        return false;
-    }
-    if (dt_us < 5000U)
+        const uint32_t dt_us = f.image_time_us - base.image_time_us;
+        return base.sequence && base.generation == f.generation && base.status == f.status &&
+               dt_us <= 100000U && f.received_us >= delay + dt_us;
+    };
+    const auto matches = [&](const VisionFrame& base, float tolerance)
     {
-        return false;
-    }
-    const auto end = f.received_us - delay;
-    if (!history.displacement(end - dt_us, end, left) ||
-        !history.forward_displacement(end - dt_us, end, forward))
-    {
-        history_missing = true;
-        locked = false;
-        reference = f;
-        return false;
-    }
-    // 车尾相机：底盘向前走，dx 增大；底盘向左走，dy 增大。
-    const float dx = f.dx - reference.dx - forward;
-    const float dy = f.dy - reference.dy - left;
-    residual_m = std::hypot(dx, dy);
-    const float dt = dt_us * 1e-6f;
-    limit_m = MAX_TARGET_SPEED * dt + noise_m;
-    if (residual_m > limit_m || std::fabs(dy / dt) > MAX_RAW_SPEED)
-    {
-        ++rejects;
-        if (!locked)
+        const uint32_t dt_us = f.image_time_us - base.image_time_us;
+        const auto end = f.received_us - delay;
+        float left = 0, forward = 0;
+        if (!history.displacement(end - dt_us, end, left) ||
+            !history.forward_displacement(end - dt_us, end, forward))
         {
-            reference = f;
+            history_missing = true;
+            return false;
         }
+        // 车尾相机：底盘向前走，dx 增大；底盘向左走，dy 增大。
+        const float dx = f.dx - base.dx - forward;
+        const float dy = f.dy - base.dy - left;
+        const float dt = dt_us * 1e-6f;
+        residual_m = std::hypot(dx, dy);
+        limit_m = MAX_TARGET_SPEED * dt + tolerance;
+        // 小球高速采帧时 10 ms 内 7 mm 的误差就能让逐帧速度越限。
+        // 保持相同的二维位移上限，交给平滑框速判断匀速，避免将毫米级噪声当成丢码。
+        return residual_m <= limit_m &&
+               ((uniform && f.status == 1) || std::fabs(dy / dt) <= MAX_RAW_SPEED);
+    };
+
+    // 优先跨过孤立坏帧。旧基准不符时，仅兑换框可用连续两张新图重建。
+    const bool same_track = comparable(reference);
+    if (same_track && f.image_time_us - reference.image_time_us < 5000U)
+    {
+        candidate = {};
         return false;
     }
+    // 连续拒绝后不再让旧基准的时间窗口越变越宽，必须由相邻新图互证。
+    const bool isolated = !candidate.sequence || candidate.sequence == reference.sequence + 1U;
+    if (same_track && isolated && matches(reference, noise_m))
+    {
+        pair_start = reference;
+    }
+    else if (f.status == 1 && f.sequence == candidate.sequence + 1U && comparable(candidate) &&
+             f.image_time_us - candidate.image_time_us >= 5000U && matches(candidate, 1e-6f))
+    {
+        // 脱离旧基准时要求补偿后的位移符合框速上限，仅保留浮点舍入余量。
+        pair_start = candidate;
+        history_missing = false;
+    }
+    else
+    {
+        candidate = {};
+        if (same_track && !history_missing)
+        {
+            ++rejects;
+            if (locked)
+            {
+                if (f.status == 1)
+                {
+                    candidate = f;
+                }
+                return false;
+            }
+        }
+        locked = false;
+        reference = f;
+        return false;
+    }
+    candidate = {};
     reference = f;
     locked = accepted = true;
     return true;
 }
 
+// 只打断匀速确认。孤立坏帧不抹掉已走过的方向，通信超时或短追时整轮重置。
+void BallTracking::interrupt()
+{
+    candidate = 0;
+    steady = false;
+    travel_m = 0.0f;
+}
+
+// 只用单程时间提前关门，计时到点不能自行判定换向或重新开门。
+bool BallTracking::can_feed(uint64_t now, uint32_t travel_us, uint32_t lead_us) const
+{
+    return turned && steady && now >= turn_us && travel_us > lead_us &&
+           now - turn_us < travel_us - lead_us;
+}
+
+// raw 已扣除曝光期间的底盘位移。仅在新的、互证通过的图像上调用。
+float BallTracking::update(const VisionFrame& frame, float raw, float dt)
+{
+    // 连续丢码包仍表示通信在线，长时间没有可信位置时不能用旧方向推断端点。
+    if (frame.received_us - last_received_us >= VisionFrame::max_frame_age_us)
+    {
+        interrupt();
+        speed = 0.0f;
+        last_steady_us = 0;
+    }
+    last_received_us = frame.received_us;
+    const uint32_t now = frame.image_time_us;
+    speed += dt / (NORMAL_TAU + dt) * (raw - speed);
+    // 反向位移超过测距误差时立即跟车，开门仍等返程确认。
+    if (steady && direction * raw * dt < -PositionFilter::noise_m)
+    {
+        speed = clamp_value(raw, speed_mps);
+    }
+
+    // 平滑速度识别停顿和换向，整段净位移确认方向，允许单帧偏离匀速。
+    const int8_t sign = speed > 0.0f ? 1 : -1;
+    const bool moving = std::fabs(std::fabs(speed) - speed_mps) <= hold_tolerance;
+    if (steady && (!moving || direction != sign))
+    {
+        interrupt();
+    }
+    if (!steady && candidate != sign)
+    {
+        candidate = sign;
+        since_us = now;
+        travel_m = 0.0f;
+    }
+    else if (!steady)
+    {
+        // 累加带符号的框位移，相邻帧中的同一测距误差会抵消。
+        travel_m += raw * dt;
+        const uint32_t elapsed = now - since_us;
+        if (elapsed >= confirm_us)
+        {
+            const float mean = candidate * travel_m / (elapsed * 1e-6f);
+            if (std::fabs(mean - speed_mps) <= speed_tolerance && moving)
+            {
+                // 必须看到两段反向运动，允许跨过零速或在端点短暂停留。
+                if (direction && direction != candidate)
+                {
+                    // 跨长间断不能推断新端点。同向恢复只能沿用原来的关门时限。
+                    turn_us = last_steady_us;
+                    turned = turn_us != 0;
+                }
+                direction = candidate;
+                steady = true;
+            }
+            since_us = now;
+            travel_m = 0.0f;
+        }
+    }
+
+    if (steady)
+    {
+        last_steady_us = frame.received_us - capture_delay_us(frame);
+    }
+    // 等待开门不妨碍转向跟随。稳定后用比赛给定速度，消除帧差噪声。
+    return steady ? direction * speed_mps : clamp_value(speed, speed_mps);
+}
+
+// 严格使用位置过滤通过的同一对图像。拒帧后不把失效的速度带给新基准。
+float TargetVelocityEstimator::update(const PositionFilter& filter, const VelocityHistory& history,
+    BallTracking* ball)
+{
+    if (!filter.accepted)
+    {
+        if (ball)
+        {
+            ball->interrupt();
+        }
+        if (initialized)
+        {
+            reset();
+        }
+        return 0.0f;
+    }
+    if (last_frame_id != filter.reference.sequence && last_frame_id != filter.pair_start.sequence)
+    {
+        reset();
+        update(filter.pair_start, history);
+    }
+    return update(filter.reference, history, ball);
+}
+
 // 预测兑换框速度
-float TargetVelocityEstimator::update(const VisionFrame& frame, const VelocityHistory& history)
+float TargetVelocityEstimator::update(const VisionFrame& frame, const VelocityHistory& history,
+    BallTracking* ball)
 {
     const float dy = frame.dy;
     const uint32_t frame_id = frame.sequence;
     const uint32_t image_time_us = frame.image_time_us;
-
 
     // 1. 检查输入
     if (!std::isfinite(dy) || (frame.status != 1 && frame.status != 3) || !frame.sequence)
@@ -148,6 +290,7 @@ float TargetVelocityEstimator::update(const VisionFrame& frame, const VelocityHi
 
     // 7. 加上底盘自身实际速度
     aligned_left_velocity = distance / dt;
+    const float previous_raw = raw_velocity;
     raw_velocity = aligned_left_velocity + relative_velocity;
 
     // 8. 更新历史数据
@@ -164,8 +307,13 @@ float TargetVelocityEstimator::update(const VisionFrame& frame, const VelocityHi
     }
 
     // 原始速度异常
-    if (std::fabs(raw_velocity) > MAX_RAW_SPEED)
+    const bool abnormal = ball
+        ? std::fabs(raw_velocity) * dt > MAX_TARGET_SPEED * dt + PositionFilter::noise_m
+        : std::fabs(raw_velocity) > MAX_RAW_SPEED;
+    if (abnormal)
     {
+        reversal_pending = false;
+        stop_pending = false;
         ++abnormal_count;
 
         // 连续三帧异常
@@ -185,27 +333,62 @@ float TargetVelocityEstimator::update(const VisionFrame& frame, const VelocityHi
 
     // 恢复正常
     abnormal_count = 0;
+    if (ball)
+    {
+        // 小球不走随机框的快慢滤波切换、单帧急停和换向等待。
+        filtered_velocity = ball->update(frame, raw_velocity, dt);
+        gate_speed = ball->speed;
+        turn_risk = !ball->steady;
+        suppress_prediction = turn_risk;
+        reversal_pending = false;
+        valid = true;
+        return filtered_velocity;
+    }
+
     // 10. 自适应滤波
-    // 突然反向
-    const bool reversing = raw_velocity * filtered_velocity < 0.0f &&
-                           std::fabs(raw_velocity) > 0.20f && std::fabs(filtered_velocity) > 0.15f;
+    // 反向既要看地面坐标下的框速，也要看偏离原轨迹的位移，避免短帧差分放大噪声。
+    const bool opposite =
+        raw_velocity * filtered_velocity < 0.0f && std::fabs(raw_velocity) > 0.10f;
+    // 两侧任一段明显超速也视为存疑，避免一次测距跳动及其回弹连触发两次反向。
+    const bool strong = std::fabs(raw_velocity) > 0.20f &&
+                        std::fabs(raw_velocity) <= REVERSE_MAX_SPEED &&
+                        std::fabs(previous_raw) <= REVERSE_MAX_SPEED &&
+                        std::fabs(raw_velocity) * dt >= REVERSE_TRAVEL_M &&
+                        std::fabs(raw_velocity - filtered_velocity) * dt >= REVERSE_EVIDENCE_M;
+    const bool suspect = opposite && (std::fabs(filtered_velocity) > 0.15f || reversal_pending);
+    const bool reversing = suspect && (strong || reversal_pending);
+    reversal_pending = suspect && !reversing;
 
-    // 突然起步
+    // 急停首帧先按普通滤波减速，连续两张新图近零再使用快速滤波。
+    const bool stopping =
+        std::fabs(raw_velocity) <= 0.10f && (std::fabs(filtered_velocity) > 0.25f || stop_pending);
+    const bool confirmed_stop = stopping && stop_pending;
+    stop_pending = stopping && !confirmed_stop;
     const bool starting = std::fabs(filtered_velocity) < 0.10f && std::fabs(raw_velocity) > 0.25f;
+    suppress_prediction = suspect || stopping;
+    // 快速滤波会放大单帧测距噪声。后门复用原始框速，按常规时间常数平滑。
+    const float prior_speed = std::fabs(gate_speed);
+    const float drop = prior_speed - std::copysign(1.0f, gate_speed) * raw_velocity;
+    const bool slowing = prior_speed >= 0.25f && drop > 0.10f;
+    // 急停、反向允许一帧触发，一般减速至少两帧。用位移差过滤高帧率测距抖动。
+    const bool confirm = suppress_prediction || slowing_m > 0.0f;
+    slowing_m = slowing ? slowing_m + drop * dt : 0.0f;
+    turn_risk = suspect || (confirm && slowing_m >= 0.0075f);
+    gate_speed += dt / (NORMAL_TAU + dt) * (raw_velocity - gate_speed);
 
-    // 突然停止
-    const bool stopping = std::fabs(filtered_velocity) > 0.25f && std::fabs(raw_velocity) < 0.10f;
-
-    // 根据运动状态启动快速滤波
-    suppress_prediction = reversing || stopping;
-    if (reversing)
+    if (reversal_pending || stop_pending)
+    {
+        // 存疑时先减速，不能让残留的快速滤波把一次跳变放大为反向。
+        fast_filter_count = 0;
+    }
+    else if (reversing)
     {
         filtered_velocity = 0.0f;
 
         fast_filter_tau = REVERSE_TAU;
         fast_filter_count = FAST_FILTER_FRAMES;
     }
-    else if (stopping)
+    else if (confirmed_stop)
     {
         fast_filter_tau = STOP_TAU;
         fast_filter_count = FAST_FILTER_FRAMES;
@@ -230,7 +413,8 @@ float TargetVelocityEstimator::update(const VisionFrame& frame, const VelocityHi
     // 一阶低通滤波
     const float alpha = dt / (tau + dt);
 
-    filtered_velocity += alpha * (raw_velocity - filtered_velocity);
+    const float measured = (reversal_pending || stopping) ? 0.0f : raw_velocity;
+    filtered_velocity += alpha * (measured - filtered_velocity);
 
     // 限幅
     filtered_velocity = clamp_value(filtered_velocity, MAX_TARGET_SPEED);
@@ -263,34 +447,9 @@ static float vision_yaw(float error, const VisionControlConfig& config)
     return clamp_value(correction, config.max_angular_speed);
 }
 
-AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& config,
+static float adaptive_left(float error_y, const VisionControlConfig& config,
     float feedforward_left, float correction_left)
 {
-    AutoVelocity output{};
-
-    if (!std::isfinite(frame.dx) || !std::isfinite(frame.dy) || !std::isfinite(frame.dyaw))
-    {
-        return output;
-    }
-
-    constexpr float DEG_TO_RAD = 3.14159265f / 180.0f;
-
-    // 角度转弧度
-    const float angle = frame.dyaw * DEG_TO_RAD;
-
-    // 计算车尾坐标系下的目标位置误差
-    // 与后门距离判断一致，保持相机纵向距离，不随 yaw 缩短。
-    const float error_x = frame.dx - config.distance;
-
-    const float error_y = frame.dy - (config.project_yaw ? config.distance * std::sin(angle) : 0.0f);
-
-    const float error_angle = std::atan2(std::sin(angle), std::cos(angle));
-
-    const float position_error = std::hypot(error_x, error_y);
-
-    // 转换为车身前进、向左的速度
-    const float kp = error_x < 0.0f ? config.kp_retreat : config.kp_forward;
-    output.forward = -kp * deadzone(error_x, config.forward_deadzone_m);
     // 增益连续变化
     // 只修正横向控制误差，开门、到位和纵向保护使用原始观测。
     const float control_error_y = error_y - correction_left;
@@ -317,7 +476,8 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
     const float dynamic_kp_left = config.kp_left + ratio * (MAX_KP_LEFT - config.kp_left);
 
     // 位置环修正速度
-    const float position_left = -dynamic_kp_left * deadzone(control_error_y, config.left_deadzone_m);
+    const float position_left =
+        -dynamic_kp_left * deadzone(control_error_y, config.left_deadzone_m);
     float ff_left = feedforward_left;
     // 位置偏差明显，并且位置修正与前馈方向冲突
     if (position_left * ff_left < 0.0f)
@@ -328,13 +488,52 @@ AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& 
 
         ff_left *= 1.0f - 0.8f * ratio;
     }
-    output.left = position_left + ff_left;
+    return position_left + ff_left;
+}
+
+AutoVelocity calculate_vision_velocity(VisionFrame& frame, VisionControlConfig& config,
+    float feedforward_left, float correction_left)
+{
+    AutoVelocity output{};
+
+    if (!std::isfinite(frame.dx) || !std::isfinite(frame.dy) || !std::isfinite(frame.dyaw))
+    {
+        return output;
+    }
+
+    constexpr float DEG_TO_RAD = 3.14159265f / 180.0f;
+
+    // 角度转弧度
+    const float angle = frame.dyaw * DEG_TO_RAD;
+
+    // 计算车尾坐标系下的目标位置误差
+    // 与后门距离判断一致，保持相机纵向距离，不随 yaw 缩短。
+    const float error_x = frame.dx - config.distance;
+
+    const float error_y =
+        frame.dy - (config.project_yaw ? config.distance * std::sin(angle) : 0.0f);
+
+    const float error_angle = std::atan2(std::sin(angle), std::cos(angle));
+
+    const float position_error = std::hypot(error_x, error_y);
+
+    // 转换为车身前进、向左的速度
+    const float kp = error_x < 0.0f ? config.kp_retreat : config.kp_forward;
+    output.forward = -kp * deadzone(error_x, config.forward_deadzone_m);
     output.yaw = vision_yaw(error_angle, config);
+    if (config.uniform)
+    {
+        // 匀速段只叠加固定比例的位置修正，避免位置误差同时改变增益和前馈。
+        output.left = feedforward_left - config.kp_left * deadzone(error_y, config.left_deadzone_m);
+    }
+    else
+    {
+        output.left = adaptive_left(error_y, config, feedforward_left, correction_left);
+    }
 
     // 前馈和位置修正叠加后，各轴独立限幅。
     output.forward = clamp_value(output.forward, config.max_forward_speed);
     output.left = clamp_value(output.left, config.max_left_speed);
-
 
     // 满足开门条件
     output.arrived = position_error <= config.position_tolerance &&
@@ -386,8 +585,9 @@ void TargetVelocityEstimator::predict(const VisionFrame& frame, const VelocityHi
     const auto age = capture_delay_us(frame) + (now - frame.received_us);
     constexpr uint32_t fade_start_us = 80000U;
     constexpr uint32_t fade_end_us = 120000U;
-    if (!valid || suppress_prediction || (frame.status != 1 && frame.status != 3) || frame.sequence != last_frame_id ||
-        !std::isfinite(yaw_rate) || std::fabs(yaw_rate) >= 0.3f || age >= fade_end_us || age > now ||
+    if (!valid || suppress_prediction || (frame.status != 1 && frame.status != 3) ||
+        frame.sequence != last_frame_id || !std::isfinite(yaw_rate) ||
+        std::fabs(yaw_rate) >= 0.3f || age >= fade_end_us || age > now ||
         !history.displacement(now - age, now, chassis_shift))
     {
         return;
@@ -402,8 +602,8 @@ void TargetVelocityEstimator::predict(const VisionFrame& frame, const VelocityHi
         return;
     }
     // 对限幅后的补偿衰减，避免满幅时在截止点骤降。转速接近阈值时同样淡出。
-    const float age_weight = age <= fade_start_us ? 1.0f :
-        float(fade_end_us - age) / float(fade_end_us - fade_start_us);
+    const float age_weight =
+        age <= fade_start_us ? 1.0f : float(fade_end_us - age) / float(fade_end_us - fade_start_us);
     const float yaw_weight = std::fmin(1.0f, (0.3f - std::fabs(yaw_rate)) / 0.1f);
     correction_left = clamp_value(gain * relative_shift, limit) * age_weight * yaw_weight;
     predicted_dy = frame.dy - correction_left;

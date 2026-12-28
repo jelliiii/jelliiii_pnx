@@ -6,8 +6,83 @@ static bool near(float a, float b)
     return std::fabs(a - b) < 1e-5f;
 }
 
+static void check_turn(float direction)
+{
+    VelocityHistory history;
+    const float speed = direction * 0.5f;
+    for (unsigned i = 0; i < 560; ++i)
+    {
+        history.push(i * 1000, speed);
+    }
+    TargetVelocityEstimator e;
+    VisionFrame f{};
+    f.status = 1;
+    f.received_us = 300000;
+    f.sequence = 1;
+    f.image_time_us = UINT32_MAX - 100000U;
+    e.update(f, history);
+    auto step = [&](float target, uint32_t dt_us = 20000)
+    {
+        f.dy += (speed - target) * (dt_us * 1e-6f);
+        f.received_us += dt_us;
+        f.image_time_us += dt_us;
+        ++f.sequence;
+        e.update(f, history);
+        assert(e.valid);
+        return e.turn_risk;
+    };
+    for (int i = 0; i < 10; ++i)
+    {
+        assert(!step(speed));
+    }
+
+    const auto steady = e;
+    const auto first = f;
+    // 10 ms 内 5 mm 跳动会让原始框速瞬间归零，后门等待更多位移证据。
+    assert(!step(0.0f, 10000));
+    assert(e.filtered_velocity * direction > 0.40f);
+    assert(step(0.0f, 10000));
+    e = steady;
+    f = first;
+    // 仍同向但连续减速。重复处理一帧不能当成第二次减速。
+    assert(!step(direction * 0.32f));
+    e.update(f, history);
+    assert(!e.turn_risk);
+    assert(step(direction * 0.20f));
+    assert(std::fabs(f.dy) < 0.05f);
+    assert(!step(speed));
+    e = steady;
+    f = first;
+    assert(step(0.0f));
+    e = steady;
+    f = first;
+    // 10 ms 的反向证据不足，重读同一帧不确认。下一帧回弹则取消。
+    assert(step(-speed, 10000));
+    assert(e.reversal_pending && e.filtered_velocity * direction > 0.0f);
+    e.update(f, history);
+    assert(e.reversal_pending && e.filtered_velocity * direction > 0.0f);
+    step(speed, 10000);
+    assert(!e.reversal_pending && e.filtered_velocity * direction > 0.0f);
+    e = steady;
+    f = first;
+    assert(step(-speed, 10000));
+    assert(step(-speed, 10000));
+    assert(!e.reversal_pending && e.filtered_velocity * direction < -0.20f);
+    e = steady;
+    f = first;
+    // 20 ms 从 +0.5 到 -0.5（或相反），位置证据充分，首帧响应。
+    assert(step(-speed));
+    assert(!e.reversal_pending && e.filtered_velocity * direction < -0.30f);
+    e.predict(f, history, f.received_us, 0);
+    assert(e.turn_risk && !e.prediction_used && near(e.predicted_dy, f.dy));
+    e.reset();
+    assert(!e.turn_risk && !e.valid && e.gate_speed == 0.0f);
+}
+
 int main()
 {
+    check_turn(1.0f);
+    check_turn(-1.0f);
     VelocityHistory h;
     float x = 0;
     assert(!h.displacement(1, 2, x));

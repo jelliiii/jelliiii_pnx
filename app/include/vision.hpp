@@ -24,6 +24,7 @@ struct VisionControlConfig
     float left_deadzone_m = 0.015f;
     bool project_yaw = true;
     float yaw_deadzone_rad = 0.015f; // 兑换默认转向死区，找卡时单独设置
+    bool uniform = false;            // 小球匀速档用固定横向增益和匀速前馈
 };
 
 struct VisionCommand
@@ -45,8 +46,8 @@ struct AutoVelocity
     bool can_unload; // 可以继续保持开门
 };
 
-// 仅供退出码跟随短暂失锁使用，截止时间不能被后续无效包延长。
-struct ExitDecay
+// 兑换和退出各自保存最后可信指令，后续无效包不能延长截止时间。
+struct VisionDecay
 {
     static constexpr uint64_t duration_us = 90000;
     uint64_t start_us{}, end_us{};
@@ -57,7 +58,9 @@ struct ExitDecay
         const auto age = frame.total_age_us(now);
         start_us = end_us = now;
         if (age >= VisionFrame::max_frame_age_us)
+        {
             return;
+        }
         const auto remaining = VisionFrame::max_frame_age_us - age;
         end_us += remaining < duration_us ? remaining : duration_us;
         initial = command;
@@ -66,7 +69,9 @@ struct ExitDecay
     bool apply(uint64_t now, AutoVelocity& out) const
     {
         if (now < start_us || now >= end_us)
+        {
             return false;
+        }
         const float t = float(now - start_us) / float(end_us - start_us);
         const float factor = 1.0f - t * t;
         out = {};
@@ -100,6 +105,7 @@ struct FollowContext
     uint32_t last_sequence = 0;
 
     bool direction_valid = false;
+    VisionDecay lateral_decay{}; // 仅允许上一拍可信的横移，失锁后禁用纵向和转向
 
     // 短时追踪信息
     uint64_t coast_start_us = 0;
@@ -118,14 +124,39 @@ constexpr float MAX_RAW_SPEED = 1.2f; // 速度估计异常上限 m/s
 struct PositionFilter
 {
     static constexpr float noise_m = 0.012f; // 两帧测距差、轮滑和时间对齐误差余量
-    static constexpr uint32_t hold_us = 40000U;
-
     VisionFrame reference{};
+    VisionFrame candidate{};  // 仅用于与下一帧相互验证
+    VisionFrame pair_start{}; // 本次通过的两帧中的第一帧，同步给速度估计器
     uint32_t sequence{}, rejects{};
     float residual_m{}, limit_m{};
     bool accepted{}, locked{}, history_missing{};
 
-    bool update(const VisionFrame& frame, const VelocityHistory& history);
+    bool update(const VisionFrame& frame, const VelocityHistory& history, bool uniform = false);
+};
+
+// 小球档只用本轮已验收的图像判断端点。方向按车头左侧为正。
+struct BallTracking
+{
+    static constexpr float speed_mps = 0.50f;
+    static constexpr float speed_tolerance = 0.20f; // 净位移折算平均速度允许偏差，m/s
+    static constexpr float hold_tolerance = 0.25f;  // 已确认后给平滑速度留出滞回
+    static constexpr uint32_t confirm_us = 100'000U;
+
+    uint64_t turn_us{}; // 上次换向前最后一张匀速图像的本地曝光时间
+    float speed{};      // 轮速补偿后的平滑框速
+    int8_t direction{}; // 最近确认的匀速方向
+    bool turned{};      // 本轮已观察到反向匀速段
+    bool steady{};      // 当前仍在匀速段
+
+    float update(const VisionFrame& frame, float raw, float dt);
+    void interrupt();
+    bool can_feed(uint64_t now, uint32_t travel_us, uint32_t lead_us) const;
+
+private:
+    int8_t candidate{};
+    uint32_t since_us{};
+    float travel_m{};
+    uint64_t last_steady_us{}, last_received_us{};
 };
 
 class TargetVelocityEstimator
@@ -152,8 +183,14 @@ public:
     float predicted_dy = 0;
     float correction_left = 0;
     bool prediction_used = false;
+    float gate_speed = 0.0f; // 仅后门使用的平滑框速，车体左向为正，m/s
+    bool turn_risk = false; // 本帧急停、反向或明显减速，仅供后门判断
+    bool reversal_pending = false; // 弱反向证据，等下一张图确认
 
-    float update(const VisionFrame& frame, const VelocityHistory& history);
+    float update(const PositionFilter& filter, const VelocityHistory& history,
+        BallTracking* ball = nullptr);
+    float update(const VisionFrame& frame, const VelocityHistory& history,
+        BallTracking* ball = nullptr);
     void predict(const VisionFrame& frame, const VelocityHistory& history, uint64_t now, float yaw_rate);
 
     void reset();
@@ -166,6 +203,8 @@ private:
 
     bool initialized = false;
     bool suppress_prediction = true;
+    float slowing_m = 0.0f;
+    bool stop_pending = false;
     uint8_t abnormal_count = 0;
     uint8_t fast_filter_count = 0;
 

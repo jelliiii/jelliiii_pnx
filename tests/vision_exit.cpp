@@ -44,7 +44,7 @@ int main()
     pose.dy = -.006f;
     assert(calculate_vision_velocity(pose, cfg).left > 0);
 
-    ExitDecay decay{};
+    VisionDecay decay{};
     AutoVelocity cmd{.30f, -.12f, .20f, true, true};
     pose.sequence = 1;
     pose.received_us = 100000;
